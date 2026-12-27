@@ -7,7 +7,12 @@ import {
   usePulsePower,
   useRotatePower,
 } from '../src/game/engine';
-import { generateFairTray, pieceFitsAnywhere, previewPlacement } from '../src/game/rng';
+import {
+  findMagneticPlacement,
+  generateFairTray,
+  pieceFitsAnywhere,
+  previewPlacement,
+} from '../src/game/rng';
 import {
   createPieceFromShape,
   getShapeById,
@@ -378,3 +383,38 @@ describe('localStorage serialization round-trip', () => {
     expect(restored.sessions.classic.holdUsedThisRound).toBe(true);
   });
 });
+
+describe('findMagneticPlacement', () => {
+  it('snaps directly to the primary valid cell without magnetization', () => {
+    const board = createEmptyBoard();
+    const dot = makePiece('dot_1');
+    const res = findMagneticPlacement(board, dot.cells, dot.rows, dot.cols, 3.1, 4.2, 0.35);
+    expect(res).toEqual({ row: 3, col: 4, magnetized: false });
+  });
+
+  it('magnetically pulls into an adjacent valid cell within 0.35 margin when primary is occupied', () => {
+    const board = createEmptyBoard();
+    board[3][3] = 0; // primary occupied
+    board[3][2] = null; // neighbor open
+    const dot = makePiece('dot_1');
+
+    // floatCol 2.72 -> round is 3 (blocked); distance past col 2's border (2.5) is 0.22 <= 0.35
+    const res = findMagneticPlacement(board, dot.cells, dot.rows, dot.cols, 3.0, 2.72, 0.35);
+    expect(res).toEqual({ row: 3, col: 2, magnetized: true });
+  });
+
+  it('returns null when occupied primary has no valid neighbor within 0.35 margin', () => {
+    const board = createEmptyBoard();
+    board[3][3] = 0;
+    board[3][4] = 0;
+    board[2][3] = 0;
+    board[4][3] = 0;
+    board[3][2] = null;
+    const dot = makePiece('dot_1');
+
+    // floatCol 2.92 -> distance past col 2's border (2.5) is 0.42 > 0.35
+    const res = findMagneticPlacement(board, dot.cells, dot.rows, dot.cols, 3.0, 2.92, 0.35);
+    expect(res).toBeNull();
+  });
+});
+

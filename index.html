@@ -27,83 +27,80 @@
   </head>
   <body>
     <div id="app" class="app-shell">
-      <header class="top-bar">
-        <div class="brand">
-          <img src="./icon.svg" alt="" class="brand-icon" width="26" height="26" aria-hidden="true" />
-          <h1 class="brand-title">PRISMA</h1>
+      <header class="hud-header">
+        <div class="top-bar">
+          <div class="brand">
+            <img src="./icon.svg" alt="" class="brand-icon" width="22" height="22" aria-hidden="true" />
+            <h1 class="brand-title">PRISMA</h1>
+            <span id="combo-badge" class="combo-badge hidden" aria-live="polite">x2</span>
+          </div>
+
+          <nav class="top-actions" aria-label="Controles principais">
+            <button id="btn-mode" type="button" class="pill-btn" aria-label="Alternar modo de jogo">
+              Clássico
+            </button>
+            <button id="btn-theme" type="button" class="pill-btn" aria-label="Alternar tema visual">
+              Neon
+            </button>
+            <button
+              id="btn-sound"
+              type="button"
+              class="icon-btn"
+              aria-label="Ativar ou silenciar som"
+              aria-pressed="true"
+              title="Som"
+            >
+              <svg id="icon-sound-on" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+              </svg>
+              <svg id="icon-sound-off" class="hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                <line x1="23" y1="9" x2="17" y2="15"></line>
+                <line x1="17" y1="9" x2="23" y2="15"></line>
+              </svg>
+            </button>
+            <button
+              id="btn-restart"
+              type="button"
+              class="icon-btn"
+              aria-label="Reiniciar partida"
+              title="Reiniciar"
+            >
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+                <polyline points="3 3 3 8 8 8"></polyline>
+              </svg>
+            </button>
+          </nav>
         </div>
 
-        <nav class="top-actions" aria-label="Controles principais">
-          <button id="btn-mode" type="button" class="pill-btn" aria-label="Alternar modo de jogo">
-            Clássico
-          </button>
-          <button id="btn-theme" type="button" class="pill-btn" aria-label="Alternar tema visual">
-            Neon
-          </button>
-          <button
-            id="btn-sound"
-            type="button"
-            class="icon-btn"
-            aria-label="Ativar ou silenciar som"
-            aria-pressed="true"
-            title="Som"
-          >
-            <svg id="icon-sound-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
-              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
-            </svg>
-            <svg id="icon-sound-off" class="hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-              <line x1="23" y1="9" x2="17" y2="15"></line>
-              <line x1="17" y1="9" x2="23" y2="15"></line>
-            </svg>
-          </button>
-          <button
-            id="btn-restart"
-            type="button"
-            class="icon-btn"
-            aria-label="Reiniciar partida"
-            title="Reiniciar"
-          >
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
-              <polyline points="3 3 3 8 8 8"></polyline>
-            </svg>
-          </button>
-        </nav>
-      </header>
-
-      <section class="hud-strip" aria-label="Placar e energia">
-        <div class="score-row">
-          <div class="score-group">
-            <span class="score-label">Pontos</span>
-            <strong id="score-value" class="score-number">0</strong>
-          </div>
-          <div id="combo-badge" class="combo-badge hidden" aria-live="polite">
-            x2
-          </div>
-          <div class="score-group score-right">
-            <span class="score-label">Recorde</span>
-            <strong id="best-value" class="score-number score-best">0</strong>
-          </div>
-        </div>
-
-        <div class="energy-bar-row">
-          <div
-            class="energy-track"
-            role="progressbar"
-            aria-label="Energia dos poderes"
-            aria-valuemin="0"
-            aria-valuemax="100"
-            aria-valuenow="0"
-            id="energy-track"
-          >
-            <div id="energy-fill" class="energy-fill" style="width: 0%"></div>
-            <span id="energy-label" class="energy-label">0%</span>
+        <div class="hud-row" aria-label="Placar e energia">
+          <div class="score-cluster">
+            <div class="score-pair">
+              <span class="score-label">Pts</span>
+              <strong id="score-value" class="score-number">0</strong>
+            </div>
+            <div class="score-pair">
+              <span class="score-label">Rec</span>
+              <strong id="best-value" class="score-number score-best">0</strong>
+            </div>
           </div>
 
-          <div class="power-buttons">
+          <div class="energy-cluster">
+            <div
+              class="energy-track"
+              role="progressbar"
+              aria-label="Energia dos poderes"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+              id="energy-track"
+            >
+              <div id="energy-fill" class="energy-fill" style="width: 0%"></div>
+              <span id="energy-label" class="energy-label">0%</span>
+            </div>
+
             <button
               id="btn-power-rotate"
               type="button"
@@ -124,7 +121,7 @@
               title="Limpar área 3x3 no tabuleiro"
             >
               <span class="power-glyph" aria-hidden="true">✦</span>
-              <span>Pulso 3x3</span>
+              <span>3x3</span>
             </button>
           </div>
         </div>
@@ -133,7 +130,7 @@
           <span id="status-banner-text"></span>
           <button id="btn-cancel-power" type="button" class="banner-cancel hidden">Cancelar</button>
         </div>
-      </section>
+      </header>
 
       <main class="stage-wrap">
         <canvas id="game-canvas" aria-label="Tabuleiro 8x8 e bandeja de peças do PRISMA"></canvas>

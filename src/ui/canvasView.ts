@@ -1,6 +1,6 @@
 import { getPulseArea } from '../game/engine';
-import { previewPlacement } from '../game/rng';
-import type { BlockStyle, ThemePalette } from '../game/themes';
+import { findMagneticPlacement, previewPlacement } from '../game/rng';
+import type { ThemePalette } from '../game/themes';
 import {
   GRID_SIZE,
   type ClearedCell,
@@ -10,6 +10,7 @@ import {
   type PieceSource,
   type PowerType,
 } from '../game/types';
+import { buildSpriteCache, type SpriteCache } from './spriteCache';
 
 interface Rect {
   x: number;
@@ -25,33 +26,47 @@ interface LayoutMetrics {
   boardPad: number;
   cellSize: number;
   cellGap: number;
+  step: number;
   dockRect: Rect;
   traySlots: [Rect, Rect, Rect];
   holdRect: Rect;
+  holdContentRect: Rect;
+  dividerX: number;
+  trayCellSize: number;
+  trayCellGap: number;
   trayBlockScale: number;
 }
 
 interface DragState {
   pointerId: number;
-  pointerType: string;
+  isTouch: boolean;
   source: PieceSource;
   piece: Piece;
   pointerX: number;
   pointerY: number;
   offsetY: number;
+  pickupElapsed: number;
   visualScale: number;
-  targetScale: number;
-  grabColFrac: number;
-  grabRowFrac: number;
-  hoverRow: number | null;
-  hoverCol: number | null;
+  // Discrete preview memoization
+  lastMemoKey: string;
+  lastPrimaryValid: boolean;
+  lastPreviewRow: number;
+  lastPreviewCol: number;
+  // Projected valid snap target
+  hoverRow: number;
+  hoverCol: number;
   hoverValid: boolean;
   wouldClearRows: number[];
   wouldClearCols: number[];
   hoverHold: boolean;
+  // Smooth ghost visual position (dragged piece itself stays 1:1 on pointer)
+  ghostX: number;
+  ghostY: number;
+  ghostInitialized: boolean;
 }
 
 interface Particle {
+  active: boolean;
   x: number;
   y: number;
   vx: number;
@@ -60,34 +75,29 @@ interface Particle {
   color: string;
   life: number;
   maxLife: number;
-  rotation: number;
-  vRot: number;
-  shape: 'square' | 'diamond' | 'triangle';
 }
 
-interface FloatingText {
+interface ClearAnimCell {
+  active: boolean;
+  row: number;
+  col: number;
+  color: ColorId;
+  colorHex: string;
+  delay: number;
+  elapsed: number;
+  duration: number;
+  sparksSpawned: boolean;
+  isPulse: boolean;
+}
+
+interface FloatingCallout {
+  active: boolean;
   x: number;
   y: number;
   vy: number;
   text: string;
   color: string;
-  scale: number;
-  life: number;
-  maxLife: number;
-}
-
-interface FlashCell {
-  row: number;
-  col: number;
-  color: string;
-  life: number;
-  maxLife: number;
-  kind: 'clear' | 'zen' | 'pulse';
-}
-
-interface PopCell {
-  row: number;
-  col: number;
+  fontSize: number;
   life: number;
   maxLife: number;
 }
@@ -101,9 +111,21 @@ export interface CanvasCallbacks {
   onPulseTarget: (row: number, col: number) => void;
 }
 
-const TOUCH_DRAG_OFFSET_Y = -75;
+const MAX_PARTICLES = 60;
+const MAX_CALLOUTS = 8;
+const PICKUP_ANIM_DURATION = 0.07; // 70ms snappy elastic pickup pop
+const SETTLE_ANIM_DURATION = 0.05; // 50ms crisp placement settle
+const CLEAR_CELL_DURATION = 0.085; // ~150ms total cascading sweep with stagger
+const CLEAR_STAGGER_STEP = 0.009;
+const CLEAR_FLASH_TIME = 0.028;
+const TRAY_REST_SCALE = 0.58;
+const MAGNETIC_MARGIN = 0.35;
 
-function roundRectPath(
+function pointInRect(px: number, py: number, rect: Rect): boolean {
+  return px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h;
+}
+
+function strokeRoundRect(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -119,10 +141,7 @@ function roundRectPath(
   ctx.arcTo(x, y + h, x, y, rad);
   ctx.arcTo(x, y, x + w, y, rad);
   ctx.closePath();
-}
-
-function pointInRect(px: number, py: number, rect: Rect): boolean {
-  return px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h;
+  ctx.stroke();
 }
 
 export class PrismaCanvasView {
@@ -133,17 +152,34 @@ export class PrismaCanvasView {
   private theme: ThemePalette;
   private activePower: PowerType | null = null;
   private layout: LayoutMetrics;
+  private sprites: SpriteCache;
   private dpr = 1;
+  private canvasLeft = 0;
+  private canvasTop = 0;
   private rafId: number | null = null;
   private lastTime = 0;
   private elapsed = 0;
+  private boardVersion = 0;
+
+  // Stable slot weights per 3-piece round so remaining pieces never shift sideways
+  private lastTrayIds: [string, string, string] = ['', '', ''];
+  private roundSlotWeights: [number, number, number] = [3, 3, 3];
 
   private drag: DragState | null = null;
   private pulseHoverCell: { row: number; col: number } | null = null;
-  private particles: Particle[] = [];
-  private floatingTexts: FloatingText[] = [];
-  private flashCells: FlashCell[] = [];
-  private popCells: PopCell[] = [];
+
+  // Pre-allocated zero-GC object pools
+  private readonly particlePool: Particle[];
+  private particleCursor = 0;
+  private readonly clearPool: ClearAnimCell[];
+  private readonly settleTimers = new Float32Array(GRID_SIZE * GRID_SIZE);
+  private readonly calloutPool: FloatingCallout[];
+  private calloutCursor = 0;
+
+  // Reusable lookup bitmasks for highlighted lines (zero Set allocations per frame)
+  private readonly clearRowMask = new Uint8Array(GRID_SIZE);
+  private readonly clearColMask = new Uint8Array(GRID_SIZE);
+
   private shakeTimer = 0;
   private shakeDuration = 0;
   private shakeMagnitude = 0;
@@ -158,14 +194,53 @@ export class PrismaCanvasView {
     callbacks: CanvasCallbacks,
   ) {
     this.canvas = canvas;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Canvas 2D context unavailable');
     this.ctx = ctx;
     this.state = initialState;
     this.theme = initialTheme;
     this.callbacks = callbacks;
 
+    this.particlePool = Array.from({ length: MAX_PARTICLES }, () => ({
+      active: false,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      size: 4,
+      color: '#ffffff',
+      life: 0,
+      maxLife: 0.3,
+    }));
+
+    this.clearPool = Array.from({ length: GRID_SIZE * GRID_SIZE }, (_, idx) => ({
+      active: false,
+      row: Math.floor(idx / GRID_SIZE),
+      col: idx % GRID_SIZE,
+      color: 0,
+      colorHex: '#ffffff',
+      delay: 0,
+      elapsed: 0,
+      duration: CLEAR_CELL_DURATION,
+      sparksSpawned: false,
+      isPulse: false,
+    }));
+
+    this.calloutPool = Array.from({ length: MAX_CALLOUTS }, () => ({
+      active: false,
+      x: 0,
+      y: 0,
+      vy: -54,
+      text: '',
+      color: '#ffffff',
+      fontSize: 19,
+      life: 0,
+      maxLife: 0.9,
+    }));
+
+    this.syncRoundSlotWeights(initialState.tray);
     this.layout = this.computeLayout(360, 560);
+    this.sprites = this.rebuildSprites();
     this.setupListeners();
     this.handleResize();
     this.startLoop();
@@ -173,13 +248,23 @@ export class PrismaCanvasView {
 
   setState(state: GameState): void {
     this.state = state;
-    if (this.drag && state.status !== 'playing') {
-      this.drag = null;
+    this.boardVersion++;
+    const weightsChanged = this.syncRoundSlotWeights(state.tray);
+    if (weightsChanged) {
+      this.layout = this.computeLayout(this.layout.width, this.layout.height);
+    }
+    if (this.drag) {
+      if (state.status !== 'playing') {
+        this.drag = null;
+      } else {
+        this.drag.lastMemoKey = '';
+      }
     }
   }
 
   setTheme(theme: ThemePalette): void {
     this.theme = theme;
+    this.sprites = this.rebuildSprites();
   }
 
   setActivePower(power: PowerType | null): void {
@@ -188,12 +273,17 @@ export class PrismaCanvasView {
       this.drag = null;
     }
     this.pulseHoverCell = null;
-    this.canvas.style.cursor = power === 'pulse' ? 'crosshair' : power === 'rotate' ? 'pointer' : 'default';
+    this.canvas.style.cursor =
+      power === 'pulse' ? 'crosshair' : power === 'rotate' ? 'pointer' : 'default';
   }
 
   triggerPlacementPop(cells: ClearedCell[]): void {
-    for (const c of cells) {
-      this.popCells.push({ row: c.row, col: c.col, life: 0.16, maxLife: 0.16 });
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      const idx = c.row * GRID_SIZE + c.col;
+      this.settleTimers[idx] = SETTLE_ANIM_DURATION;
+      // If player places rapidly onto a cell still sweeping from prior clear, cancel old sweep
+      this.clearPool[idx].active = false;
     }
   }
 
@@ -203,80 +293,83 @@ export class PrismaCanvasView {
     callouts: string[],
     pointsEarned: number,
     kind: 'clear' | 'zen' | 'pulse' = 'clear',
+    clearedRows: number[] = [],
+    clearedCols: number[] = [],
   ): void {
-    const { boardRect, boardPad, cellSize, cellGap } = this.layout;
-    const step = cellSize + cellGap;
+    const { boardRect, boardPad, cellSize, step } = this.layout;
+    const isPulse = kind === 'pulse';
+    const isZen = kind === 'zen';
+
+    // Map stagger order along cleared rows/columns for snappy cascading sweep (~150ms total)
+    const rowSet = new Set(clearedRows);
+    const colSet = new Set(clearedCols);
 
     let sumX = 0;
     let sumY = 0;
 
-    for (const cell of clearedCells) {
-      const style = this.theme.blocks[cell.color];
-      const cx = boardRect.x + boardPad + cell.col * step + cellSize / 2;
-      const cy = boardRect.y + boardPad + cell.row * step + cellSize / 2;
-      sumX += cx;
-      sumY += cy;
+    for (let i = 0; i < clearedCells.length; i++) {
+      const cell = clearedCells[i];
+      const idx = cell.row * GRID_SIZE + cell.col;
+      const anim = this.clearPool[idx];
 
-      this.flashCells.push({
-        row: cell.row,
-        col: cell.col,
-        color: kind === 'pulse' ? this.theme.pulseHighlight : style.highlight,
-        life: kind === 'zen' ? 0.55 : 0.28,
-        maxLife: kind === 'zen' ? 0.55 : 0.28,
-        kind,
-      });
-
-      const count = linesCleared >= 2 ? 5 : 4;
-      for (let i = 0; i < count; i++) {
-        const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.7;
-        const speed = 75 + Math.random() * 145;
-        const shapes: Particle['shape'][] = ['square', 'diamond', 'triangle'];
-        this.particles.push({
-          x: cx + (Math.random() - 0.5) * cellSize * 0.35,
-          y: cy + (Math.random() - 0.5) * cellSize * 0.35,
-          vx: Math.cos(angle) * speed,
-          vy: Math.sin(angle) * speed - 40,
-          size: 4 + Math.random() * 5.5,
-          color: i % 3 === 0 ? style.highlight : style.base,
-          life: 0.42 + Math.random() * 0.28,
-          maxLife: 0.42 + Math.random() * 0.28,
-          rotation: Math.random() * Math.PI,
-          vRot: (Math.random() - 0.5) * 10,
-          shape: shapes[(i + cell.row + cell.col) % shapes.length],
-        });
+      let staggerIndex = i % 8;
+      if (rowSet.has(cell.row)) {
+        staggerIndex = cell.col;
+      } else if (colSet.has(cell.col)) {
+        staggerIndex = cell.row;
       }
+
+      anim.active = true;
+      anim.row = cell.row;
+      anim.col = cell.col;
+      anim.color = cell.color;
+      anim.colorHex = isPulse
+        ? this.theme.pulseHighlight
+        : this.theme.blocks[cell.color].base;
+      anim.delay = isZen ? Math.min(0.08, staggerIndex * 0.01) : staggerIndex * CLEAR_STAGGER_STEP;
+      anim.elapsed = 0;
+      anim.duration = isZen ? 0.14 : CLEAR_CELL_DURATION;
+      anim.sparksSpawned = false;
+      anim.isPulse = isPulse;
+
+      sumX += boardRect.x + boardPad + cell.col * step + cellSize * 0.5;
+      sumY += boardRect.y + boardPad + cell.row * step + cellSize * 0.5;
     }
 
-    const centerX = clearedCells.length > 0 ? sumX / clearedCells.length : boardRect.x + boardRect.w / 2;
-    const centerY = clearedCells.length > 0 ? sumY / clearedCells.length : boardRect.y + boardRect.h / 2;
+    const centerX =
+      clearedCells.length > 0 ? sumX / clearedCells.length : boardRect.x + boardRect.w * 0.5;
+    const centerY =
+      clearedCells.length > 0 ? sumY / clearedCells.length : boardRect.y + boardRect.h * 0.5;
 
     if (pointsEarned > 0 && clearedCells.length > 0) {
-      this.spawnText(`+${pointsEarned}`, centerX, centerY - 6, this.theme.text, 1.0);
+      this.spawnCallout(`+${pointsEarned}`, centerX, centerY - 6, this.theme.text, 19);
     }
 
-    callouts.forEach((label, idx) => {
-      const yOffset = -34 - idx * 28;
+    for (let i = 0; i < callouts.length; i++) {
+      const label = callouts[i];
       const color =
         label.includes('LIMPO') || label.includes('ZEN')
           ? this.theme.accent
           : label.includes('PULSO')
             ? this.theme.pulseHighlight
             : this.theme.text;
-      this.spawnText(label, boardRect.x + boardRect.w / 2, Math.max(boardRect.y + 42, centerY + yOffset), color, label.includes('COMBO') || label.includes('LIMPO') ? 1.28 : 1.15);
-    });
+      const fontSize = label.includes('COMBO') || label.includes('LIMPO') ? 24 : 21;
+      const y = Math.max(boardRect.y + 38, centerY - 30 - i * 26);
+      this.spawnCallout(label, boardRect.x + boardRect.w * 0.5, y, color, fontSize);
+    }
 
     // Micro screen-shake strictly ONLY on combos of 2+ lines
     if (kind === 'clear' && linesCleared >= 2) {
-      this.shakeMagnitude = Math.min(7, 2.2 + linesCleared * 1.15);
-      this.shakeDuration = 0.22;
-      this.shakeTimer = 0.22;
+      this.shakeMagnitude = Math.min(6, 2.0 + linesCleared * 1.0);
+      this.shakeDuration = 0.14;
+      this.shakeTimer = 0.14;
     }
   }
 
   triggerCenterCallout(text: string, color?: string): void {
-    const cx = this.layout.boardRect.x + this.layout.boardRect.w / 2;
-    const cy = this.layout.boardRect.y + this.layout.boardRect.h / 2;
-    this.spawnText(text, cx, cy, color ?? this.theme.accent, 1.15);
+    const cx = this.layout.boardRect.x + this.layout.boardRect.w * 0.5;
+    const cy = this.layout.boardRect.y + this.layout.boardRect.h * 0.5;
+    this.spawnCallout(text, cx, cy, color ?? this.theme.accent, 21);
   }
 
   triggerRotateSpin(source: PieceSource): void {
@@ -284,7 +377,7 @@ export class PrismaCanvasView {
   }
 
   triggerHoldPulse(): void {
-    this.holdPulseTimer = 0.26;
+    this.holdPulseTimer = 0.18;
   }
 
   destroy(): void {
@@ -294,27 +387,125 @@ export class PrismaCanvasView {
     }
     this.resizeObserver?.disconnect();
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
+    this.canvas.removeEventListener('touchstart', this.onTouchPrevent);
+    this.canvas.removeEventListener('touchmove', this.onTouchPrevent);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('pointercancel', this.onPointerCancel);
+    window.removeEventListener('resize', this.onWindowResize);
   }
 
-  private spawnText(text: string, x: number, y: number, color: string, scale: number): void {
-    const clampedX = Math.max(82, Math.min(this.layout.width - 82, x));
-    this.floatingTexts.push({
-      x: clampedX,
-      y,
-      vy: -56,
-      text,
-      color,
-      scale,
-      life: 1.05,
-      maxLife: 1.05,
-    });
+  private syncRoundSlotWeights(tray: (Piece | null)[]): boolean {
+    const ids: [string, string, string] = [
+      tray[0]?.id ?? '',
+      tray[1]?.id ?? '',
+      tray[2]?.id ?? '',
+    ];
+    let isFreshRound = true;
+    for (let i = 0; i < 3; i++) {
+      if (ids[i] === '' || ids[i] === this.lastTrayIds[i]) {
+        isFreshRound = false;
+      }
+    }
+
+    let changed = false;
+    if (isFreshRound || (this.lastTrayIds[0] === '' && this.lastTrayIds[1] === '' && this.lastTrayIds[2] === '')) {
+      for (let i = 0; i < 3; i++) {
+        const piece = tray[i];
+        if (piece) {
+          const w = Math.max(2.2, piece.cols + 0.3);
+          if (Math.abs(this.roundSlotWeights[i] - w) > 0.01) {
+            this.roundSlotWeights[i] = w;
+            changed = true;
+          }
+        }
+      }
+    } else {
+      // Handle Hold swap or Rotate power changing a single piece's width
+      for (let i = 0; i < 3; i++) {
+        const piece = tray[i];
+        if (piece && ids[i] !== this.lastTrayIds[i]) {
+          const needed = Math.max(2.2, piece.cols + 0.3);
+          if (needed > this.roundSlotWeights[i]) {
+            this.roundSlotWeights[i] = needed;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    this.lastTrayIds = ids;
+    return changed;
   }
+
+  private spawnParticle(x: number, y: number, color: string, count: number): void {
+    for (let i = 0; i < count; i++) {
+      const p = this.particlePool[this.particleCursor];
+      this.particleCursor = (this.particleCursor + 1) % MAX_PARTICLES;
+
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 90 + Math.random() * 170;
+      p.active = true;
+      p.x = x + (Math.random() - 0.5) * 12;
+      p.y = y + (Math.random() - 0.5) * 12;
+      p.vx = Math.cos(angle) * speed;
+      p.vy = Math.sin(angle) * speed - 65;
+      p.size = 4 + Math.random() * 4.5;
+      p.color = color;
+      p.maxLife = 0.24 + Math.random() * 0.18;
+      p.life = p.maxLife;
+    }
+  }
+
+  private spawnCallout(text: string, x: number, y: number, color: string, fontSize: number): void {
+    const ft = this.calloutPool[this.calloutCursor];
+    this.calloutCursor = (this.calloutCursor + 1) % MAX_CALLOUTS;
+
+    ft.active = true;
+    ft.x = Math.max(84, Math.min(this.layout.width - 84, x));
+    ft.y = y;
+    ft.vy = -62;
+    ft.text = text;
+    ft.color = color;
+    ft.fontSize = fontSize;
+    ft.maxLife = 0.78;
+    ft.life = 0.78;
+  }
+
+  private rebuildSprites(): SpriteCache {
+    return buildSpriteCache(
+      {
+        boardW: this.layout.boardRect.w,
+        boardH: this.layout.boardRect.h,
+        boardPad: this.layout.boardPad,
+        cellSize: this.layout.cellSize,
+        cellGap: this.layout.cellGap,
+        trayCellSize: this.layout.trayCellSize,
+        dockW: this.layout.dockRect.w,
+        dockH: this.layout.dockRect.h,
+        holdX: this.layout.holdRect.x - this.layout.dockRect.x,
+        holdY: this.layout.holdRect.y - this.layout.dockRect.y,
+        holdW: this.layout.holdRect.w,
+        holdH: this.layout.holdRect.h,
+        dividerX: this.layout.dividerX - this.layout.dockRect.x,
+        dpr: this.dpr,
+      },
+      this.theme,
+    );
+  }
+
+  private onTouchPrevent = (e: TouchEvent): void => {
+    e.preventDefault();
+  };
+
+  private onWindowResize = (): void => {
+    this.handleResize();
+  };
 
   private setupListeners(): void {
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
+    this.canvas.addEventListener('touchstart', this.onTouchPrevent, { passive: false });
+    this.canvas.addEventListener('touchmove', this.onTouchPrevent, { passive: false });
     window.addEventListener('pointermove', this.onPointerMove, { passive: false });
     window.addEventListener('pointerup', this.onPointerUp);
     window.addEventListener('pointercancel', this.onPointerCancel);
@@ -323,8 +514,14 @@ export class PrismaCanvasView {
       this.resizeObserver = new ResizeObserver(() => this.handleResize());
       this.resizeObserver.observe(this.canvas.parentElement);
     } else {
-      window.addEventListener('resize', () => this.handleResize());
+      window.addEventListener('resize', this.onWindowResize);
     }
+  }
+
+  private refreshCanvasOrigin(): void {
+    const rect = this.canvas.getBoundingClientRect();
+    this.canvasLeft = rect.left;
+    this.canvasTop = rect.top;
   }
 
   private handleResize(): void {
@@ -333,31 +530,36 @@ export class PrismaCanvasView {
     const rect = parent.getBoundingClientRect();
     const w = Math.max(260, Math.floor(rect.width));
     const h = Math.max(360, Math.floor(rect.height));
-    this.dpr = Math.min(2, window.devicePixelRatio || 1);
+
+    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.canvas.width = Math.round(w * this.dpr);
     this.canvas.height = Math.round(h * this.dpr);
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;
+
     this.layout = this.computeLayout(w, h);
+    this.sprites = this.rebuildSprites();
+    this.refreshCanvasOrigin();
   }
 
   private computeLayout(width: number, height: number): LayoutMetrics {
-    const gapBetweenBoardAndDock = Math.max(12, Math.min(20, height * 0.025));
-    const maxBoardW = width - 4;
-    const maxBoardH = height * 0.72;
-    const minDockH = Math.max(106, Math.min(138, height * 0.22));
-    const boardSide = Math.max(
-      210,
-      Math.floor(Math.min(maxBoardW, maxBoardH, height - minDockH - gapBetweenBoardAndDock - 4)),
-    );
+    // Proportional dock (~22%-24% of stage height) leaving maximum room for the 8x8 board
+    const dockH = Math.round(Math.max(114, Math.min(176, height * 0.235)));
+    const gapBetween = Math.max(8, Math.min(14, Math.round(height * 0.016)));
 
-    const dockH = Math.max(
-      98,
-      Math.min(144, Math.floor(height - boardSide - gapBetweenBoardAndDock - 4)),
-    );
+    const availW = width;
+    const availBoardH = height - dockH - gapBetween - 2;
+    const rawBoardSide = Math.max(220, Math.min(availW, availBoardH));
 
-    const totalStackH = boardSide + gapBetweenBoardAndDock + dockH;
-    const startY = Math.max(2, Math.floor((height - totalStackH) / 2));
+    // Tight 2px-3px internal gap so filled squares look bold, big, and solid
+    const cellGap = rawBoardSide >= 430 ? 3 : 2;
+    const boardPad = 4;
+    const cellSize = Math.floor((rawBoardSide - boardPad * 2 - cellGap * (GRID_SIZE - 1)) / GRID_SIZE);
+    const step = cellSize + cellGap;
+    const boardSide = cellSize * GRID_SIZE + cellGap * (GRID_SIZE - 1) + boardPad * 2;
+
+    const totalStackH = boardSide + gapBetween + dockH;
+    const startY = Math.max(0, Math.floor((height - totalStackH) / 2));
 
     const boardRect: Rect = {
       x: Math.floor((width - boardSide) / 2),
@@ -366,53 +568,56 @@ export class PrismaCanvasView {
       h: boardSide,
     };
 
-    const boardPad = Math.max(7, Math.floor(boardSide * 0.025));
-    const cellGap = Math.max(3, Math.floor(boardSide * 0.009));
-    const innerBoard = boardSide - boardPad * 2;
-    const cellSize = (innerBoard - cellGap * (GRID_SIZE - 1)) / GRID_SIZE;
-
     const dockRect: Rect = {
       x: boardRect.x,
-      y: boardRect.y + boardRect.h + gapBetweenBoardAndDock,
+      y: boardRect.y + boardRect.h + gapBetween,
       w: boardRect.w,
       h: dockH,
     };
 
-    const dockPad = 8;
-    const dividerGap = 10;
-    const slotGap = 6;
+    const dockPad = 6;
+    const dividerGap = 8;
     const innerDockW = dockRect.w - dockPad * 2;
-    const holdW = Math.floor(innerDockW * 0.235);
+    const holdW = Math.floor(innerDockW * 0.22);
     const trayTotalW = innerDockW - holdW - dividerGap;
-    const singleTrayW = (trayTotalW - slotGap * 2) / 3;
+    const slotGap = 4;
+    const availableSlotW = trayTotalW - slotGap * 2;
+
+    const [w0, w1, w2] = this.roundSlotWeights;
+    const weightSum = w0 + w1 + w2;
+    const sw0 = Math.floor((availableSlotW * w0) / weightSum);
+    const sw1 = Math.floor((availableSlotW * w1) / weightSum);
+    const sw2 = availableSlotW - sw0 - sw1;
     const slotH = dockRect.h - dockPad * 2;
 
     const traySlots: [Rect, Rect, Rect] = [
-      { x: dockRect.x + dockPad, y: dockRect.y + dockPad, w: singleTrayW, h: slotH },
+      { x: dockRect.x + dockPad, y: dockRect.y + dockPad, w: sw0, h: slotH },
+      { x: dockRect.x + dockPad + sw0 + slotGap, y: dockRect.y + dockPad, w: sw1, h: slotH },
       {
-        x: dockRect.x + dockPad + singleTrayW + slotGap,
+        x: dockRect.x + dockPad + sw0 + slotGap + sw1 + slotGap,
         y: dockRect.y + dockPad,
-        w: singleTrayW,
-        h: slotH,
-      },
-      {
-        x: dockRect.x + dockPad + (singleTrayW + slotGap) * 2,
-        y: dockRect.y + dockPad,
-        w: singleTrayW,
+        w: sw2,
         h: slotH,
       },
     ];
 
+    const dividerX = dockRect.x + dockPad + trayTotalW + Math.floor(dividerGap / 2);
     const holdRect: Rect = {
       x: dockRect.x + dockPad + trayTotalW + dividerGap,
       y: dockRect.y + dockPad,
       w: holdW,
       h: slotH,
     };
+    const holdContentRect: Rect = {
+      x: holdRect.x + 4,
+      y: holdRect.y + 15,
+      w: holdRect.w - 8,
+      h: holdRect.h - 29,
+    };
 
-    // Scale small preview blocks so even a 5-cell or 3x3 piece fits comfortably in any slot
-    const maxPreviewCell = Math.min((singleTrayW - 14) / 5, (slotH - 22) / 5);
-    const trayBlockScale = Math.max(0.32, Math.min(0.56, maxPreviewCell / cellSize));
+    // Resting tray piece scale ~0.58x (within 0.55x-0.62x target range)
+    const trayCellSize = Math.max(12, Math.round(cellSize * TRAY_REST_SCALE));
+    const trayCellGap = Math.max(1, Math.round(cellGap * TRAY_REST_SCALE));
 
     return {
       width,
@@ -421,32 +626,29 @@ export class PrismaCanvasView {
       boardPad,
       cellSize,
       cellGap,
+      step,
       dockRect,
       traySlots,
       holdRect,
-      trayBlockScale,
-    };
-  }
-
-  private getCanvasPoint(e: PointerEvent): { x: number; y: number } {
-    const rect = this.canvas.getBoundingClientRect();
-    return {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
+      holdContentRect,
+      dividerX,
+      trayCellSize,
+      trayCellGap,
+      trayBlockScale: trayCellSize / cellSize,
     };
   }
 
   private hitTestBoardCell(px: number, py: number): { row: number; col: number } | null {
-    const { boardRect, boardPad, cellSize, cellGap } = this.layout;
-    const step = cellSize + cellGap;
+    const { boardRect, boardPad, cellGap, step } = this.layout;
     const lx = px - (boardRect.x + boardPad);
     const ly = py - (boardRect.y + boardPad);
     if (lx < -cellGap || ly < -cellGap || lx > GRID_SIZE * step || ly > GRID_SIZE * step) {
       return null;
     }
-    const col = Math.max(0, Math.min(GRID_SIZE - 1, Math.floor(lx / step)));
-    const row = Math.max(0, Math.min(GRID_SIZE - 1, Math.floor(ly / step)));
-    return { row, col };
+    return {
+      row: Math.max(0, Math.min(GRID_SIZE - 1, Math.floor(ly / step))),
+      col: Math.max(0, Math.min(GRID_SIZE - 1, Math.floor(lx / step))),
+    };
   }
 
   private hitTestSlot(px: number, py: number): PieceSource | null {
@@ -462,92 +664,122 @@ export class PrismaCanvasView {
   }
 
   private updateDragProjection(drag: DragState): void {
-    const { boardRect, boardPad, cellSize, cellGap, holdRect } = this.layout;
-    const step = cellSize + cellGap;
+    const { boardRect, boardPad, cellGap, step, holdRect } = this.layout;
 
-    const visualCenterX = drag.pointerX;
-    const visualCenterY = drag.pointerY + drag.offsetY;
-
-    // Check Hold drop zone for tray pieces (use raw pointer position for comfortable reach)
+    // Hold drop zone checks raw pointer so thumb easily hits RESERVA
     if (drag.source.kind === 'tray' && pointInRect(drag.pointerX, drag.pointerY, holdRect)) {
       drag.hoverHold = true;
-      drag.hoverRow = null;
-      drag.hoverCol = null;
       drag.hoverValid = false;
       drag.wouldClearRows = [];
       drag.wouldClearCols = [];
+      drag.lastMemoKey = 'hold';
+      drag.lastPrimaryValid = false;
+      drag.ghostInitialized = false;
       return;
     }
     drag.hoverHold = false;
 
+    const visualCenterX = drag.pointerX;
+    const visualCenterY = drag.pointerY + drag.offsetY;
     const pieceW = drag.piece.cols * step - cellGap;
     const pieceH = drag.piece.rows * step - cellGap;
-    const topLeftX = visualCenterX - pieceW / 2;
-    const topLeftY = visualCenterY - pieceH / 2;
+    const topLeftX = visualCenterX - pieceW * 0.5;
+    const topLeftY = visualCenterY - pieceH * 0.5;
 
     const originX = boardRect.x + boardPad;
     const originY = boardRect.y + boardPad;
+    const floatRow = (topLeftY - originY) / step;
+    const floatCol = (topLeftX - originX) / step;
 
-    const col = Math.round((topLeftX - originX) / step);
-    const row = Math.round((topLeftY - originY) / step);
+    const gridRow = Math.round(floatRow);
+    const gridCol = Math.round(floatCol);
 
+    // Memoize fast-path: if primary discrete cell was already valid and unchanged, skip all math!
     if (
-      col >= -1 &&
-      row >= -1 &&
-      col <= GRID_SIZE &&
-      row <= GRID_SIZE &&
-      visualCenterX >= boardRect.x - cellSize &&
-      visualCenterX <= boardRect.x + boardRect.w + cellSize &&
-      visualCenterY >= boardRect.y - cellSize &&
-      visualCenterY <= boardRect.y + boardRect.h + cellSize
+      drag.lastPrimaryValid &&
+      drag.hoverRow === gridRow &&
+      drag.hoverCol === gridCol &&
+      drag.lastMemoKey !== ''
     ) {
-      const clampedRow = Math.max(0, Math.min(GRID_SIZE - drag.piece.rows, row));
-      const clampedCol = Math.max(0, Math.min(GRID_SIZE - drag.piece.cols, col));
-      const exactRow = row;
-      const exactCol = col;
-      const tryRow =
-        exactRow >= 0 && exactRow <= GRID_SIZE - drag.piece.rows ? exactRow : clampedRow;
-      const tryCol =
-        exactCol >= 0 && exactCol <= GRID_SIZE - drag.piece.cols ? exactCol : clampedCol;
-
-      // Only snap to clamped edge if within half a cell tolerance
-      if (Math.abs(exactRow - tryRow) <= 1 && Math.abs(exactCol - tryCol) <= 1) {
-        const preview = previewPlacement(this.state.board, drag.piece, tryRow, tryCol);
-        drag.hoverRow = tryRow;
-        drag.hoverCol = tryCol;
-        drag.hoverValid = preview.valid;
-        drag.wouldClearRows = preview.wouldClearRows;
-        drag.wouldClearCols = preview.wouldClearCols;
-        return;
-      }
+      return;
     }
 
-    drag.hoverRow = null;
-    drag.hoverCol = null;
-    drag.hoverValid = false;
-    drag.wouldClearRows = [];
-    drag.wouldClearCols = [];
+    // Discrete magnetic band key (0.15 = exact 0.5 - 0.35 neighbor pull threshold)
+    const dRow = floatRow - gridRow;
+    const dCol = floatCol - gridCol;
+    const qRow = dRow < -0.15 ? -1 : dRow > 0.15 ? 1 : 0;
+    const qCol = dCol < -0.15 ? -1 : dCol > 0.15 ? 1 : 0;
+    const memoKey = `${this.boardVersion}|${gridRow}|${gridCol}|${qRow}|${qCol}`;
+
+    if (memoKey === drag.lastMemoKey) {
+      return;
+    }
+    drag.lastMemoKey = memoKey;
+
+    const snap = findMagneticPlacement(
+      this.state.board,
+      drag.piece.cells,
+      drag.piece.rows,
+      drag.piece.cols,
+      floatRow,
+      floatCol,
+      MAGNETIC_MARGIN,
+    );
+
+    if (!snap) {
+      drag.hoverValid = false;
+      drag.lastPrimaryValid = false;
+      drag.lastPreviewRow = -1;
+      drag.lastPreviewCol = -1;
+      drag.wouldClearRows = [];
+      drag.wouldClearCols = [];
+      drag.ghostInitialized = false;
+      return;
+    }
+
+    drag.hoverValid = true;
+    drag.hoverRow = snap.row;
+    drag.hoverCol = snap.col;
+    drag.lastPrimaryValid = !snap.magnetized;
+
+    const targetX = originX + snap.col * step;
+    const targetY = originY + snap.row * step;
+    if (!drag.ghostInitialized) {
+      drag.ghostX = targetX;
+      drag.ghostY = targetY;
+      drag.ghostInitialized = true;
+    }
+
+    // Preview line-clear simulation memoized strictly by discrete snapped (row, col)
+    if (snap.row !== drag.lastPreviewRow || snap.col !== drag.lastPreviewCol) {
+      drag.lastPreviewRow = snap.row;
+      drag.lastPreviewCol = snap.col;
+      const preview = previewPlacement(this.state.board, drag.piece, snap.row, snap.col);
+      drag.wouldClearRows = preview.wouldClearRows;
+      drag.wouldClearCols = preview.wouldClearCols;
+    }
   }
 
   private onPointerDown = (e: PointerEvent): void => {
     if (this.state.status !== 'playing') return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const pt = this.getCanvasPoint(e);
 
-    // Handle active power targeting first
+    // Refresh cached origin once on pointerdown so pointermove never hits layout
+    this.refreshCanvasOrigin();
+    const px = e.clientX - this.canvasLeft;
+    const py = e.clientY - this.canvasTop;
+
     if (this.activePower === 'rotate') {
-      const slot = this.hitTestSlot(pt.x, pt.y);
+      const slot = this.hitTestSlot(px, py);
       if (slot) {
         const piece = slot.kind === 'tray' ? this.state.tray[slot.index] : this.state.hold;
-        if (piece) {
-          this.callbacks.onRotateTarget(slot);
-        }
+        if (piece) this.callbacks.onRotateTarget(slot);
       }
       return;
     }
 
     if (this.activePower === 'pulse') {
-      const cell = this.hitTestBoardCell(pt.x, pt.y);
+      const cell = this.hitTestBoardCell(px, py);
       if (cell) {
         this.pulseHoverCell = cell;
         if (e.pointerType === 'mouse') {
@@ -557,31 +789,39 @@ export class PrismaCanvasView {
       return;
     }
 
-    // Normal piece drag start
-    const slot = this.hitTestSlot(pt.x, pt.y);
+    // Non-blocking drag start: always allowed even during active clear animations!
+    const slot = this.hitTestSlot(px, py);
     if (!slot) return;
     const piece = slot.kind === 'tray' ? this.state.tray[slot.index] : this.state.hold;
     if (!piece) return;
 
     const isTouch = e.pointerType === 'touch' || e.pointerType === 'pen';
+    const baseOffset = Math.round(Math.max(76, Math.min(88, this.layout.cellSize * 1.75)));
+    const tallBonus = piece.rows >= 4 ? 10 : 0;
+
     const drag: DragState = {
       pointerId: e.pointerId,
-      pointerType: e.pointerType,
+      isTouch,
       source: slot,
       piece,
-      pointerX: pt.x,
-      pointerY: pt.y,
-      offsetY: isTouch ? TOUCH_DRAG_OFFSET_Y : 0,
+      pointerX: px,
+      pointerY: py,
+      offsetY: isTouch ? -(baseOffset + tallBonus) : 0,
+      pickupElapsed: 0,
       visualScale: this.layout.trayBlockScale,
-      targetScale: 1,
-      grabColFrac: 0.5,
-      grabRowFrac: 0.5,
-      hoverRow: null,
-      hoverCol: null,
+      lastMemoKey: '',
+      lastPrimaryValid: false,
+      lastPreviewRow: -1,
+      lastPreviewCol: -1,
+      hoverRow: -1,
+      hoverCol: -1,
       hoverValid: false,
       wouldClearRows: [],
       wouldClearCols: [],
       hoverHold: false,
+      ghostX: 0,
+      ghostY: 0,
+      ghostInitialized: false,
     };
 
     this.drag = drag;
@@ -591,33 +831,41 @@ export class PrismaCanvasView {
   };
 
   private onPointerMove = (e: PointerEvent): void => {
-    const pt = this.getCanvasPoint(e);
+    const px = e.clientX - this.canvasLeft;
+    const py = e.clientY - this.canvasTop;
 
     if (this.activePower === 'pulse') {
-      this.pulseHoverCell = this.hitTestBoardCell(pt.x, pt.y);
+      this.pulseHoverCell = this.hitTestBoardCell(px, py);
       return;
     }
 
-    if (!this.drag || e.pointerId !== this.drag.pointerId) return;
-    this.drag.pointerX = pt.x;
-    this.drag.pointerY = pt.y;
-    this.updateDragProjection(this.drag);
+    const drag = this.drag;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+
+    // 1:1 instant position tracking — zero lerp lag on the dragged piece
+    drag.pointerX = px;
+    drag.pointerY = py;
+    this.updateDragProjection(drag);
     e.preventDefault();
   };
 
   private onPointerUp = (e: PointerEvent): void => {
     if (this.activePower === 'pulse' && e.pointerType !== 'mouse') {
-      const pt = this.getCanvasPoint(e);
-      const cell = this.hitTestBoardCell(pt.x, pt.y) ?? this.pulseHoverCell;
-      if (cell) {
-        this.callbacks.onPulseTarget(cell.row, cell.col);
-      }
+      const px = e.clientX - this.canvasLeft;
+      const py = e.clientY - this.canvasTop;
+      const cell = this.hitTestBoardCell(px, py) ?? this.pulseHoverCell;
+      if (cell) this.callbacks.onPulseTarget(cell.row, cell.col);
       this.pulseHoverCell = null;
       return;
     }
 
-    if (!this.drag || e.pointerId !== this.drag.pointerId) return;
     const drag = this.drag;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+
+    // Ensure final pointerup coordinates are projected before committing drop
+    drag.pointerX = e.clientX - this.canvasLeft;
+    drag.pointerY = e.clientY - this.canvasTop;
+    this.updateDragProjection(drag);
     this.drag = null;
 
     if (drag.hoverHold && drag.source.kind === 'tray') {
@@ -625,12 +873,14 @@ export class PrismaCanvasView {
       return;
     }
 
-    if (drag.hoverValid && drag.hoverRow !== null && drag.hoverCol !== null) {
+    if (drag.hoverValid) {
       this.callbacks.onPlace(drag.source, drag.hoverRow, drag.hoverCol);
       return;
     }
 
-    if (drag.hoverRow !== null || drag.hoverCol !== null) {
+    // Play invalid feedback only if dropped over/near the board area
+    const visualY = drag.pointerY + drag.offsetY;
+    if (pointInRect(drag.pointerX, visualY, this.layout.boardRect)) {
       this.callbacks.onInvalidDrop();
     }
   };
@@ -655,10 +905,35 @@ export class PrismaCanvasView {
   }
 
   private update(dt: number): void {
-    if (this.drag) {
-      // Smoothly interpolate dragged piece from tray scale to 1.0 grid scale
-      const lerpFactor = 1 - Math.exp(-22 * dt);
-      this.drag.visualScale += (this.drag.targetScale - this.drag.visualScale) * lerpFactor;
+    const drag = this.drag;
+    if (drag) {
+      // Snappy ~70ms pickup elastic pop: trayBlockScale -> 1.05 -> 1.0
+      if (drag.pickupElapsed < PICKUP_ANIM_DURATION) {
+        drag.pickupElapsed += dt;
+        const t = Math.min(1, drag.pickupElapsed / PICKUP_ANIM_DURATION);
+        if (t < 0.72) {
+          const p = t / 0.72;
+          const ease = 1 - (1 - p) * (1 - p);
+          drag.visualScale =
+            this.layout.trayBlockScale + (1.05 - this.layout.trayBlockScale) * ease;
+        } else {
+          const p = (t - 0.72) / 0.28;
+          drag.visualScale = 1.05 - 0.05 * p;
+        }
+      } else {
+        drag.visualScale = 1;
+      }
+
+      // Smoothly pull ghost preview toward magnetic snapped target
+      if (drag.hoverValid && drag.ghostInitialized) {
+        const originX = this.layout.boardRect.x + this.layout.boardPad;
+        const originY = this.layout.boardRect.y + this.layout.boardPad;
+        const targetX = originX + drag.hoverCol * this.layout.step;
+        const targetY = originY + drag.hoverRow * this.layout.step;
+        const k = 1 - Math.exp(-48 * dt);
+        drag.ghostX += (targetX - drag.ghostX) * k;
+        drag.ghostY += (targetY - drag.ghostY) * k;
+      }
     }
 
     if (this.shakeTimer > 0) {
@@ -670,548 +945,457 @@ export class PrismaCanvasView {
     }
 
     if (this.rotateSpinSlot) {
-      this.rotateSpinSlot.progress += dt / 0.24;
-      if (this.rotateSpinSlot.progress >= 1) {
-        this.rotateSpinSlot = null;
+      this.rotateSpinSlot.progress += dt / 0.16;
+      if (this.rotateSpinSlot.progress >= 1) this.rotateSpinSlot = null;
+    }
+
+    // Placement settle timers (50ms)
+    for (let i = 0; i < 64; i++) {
+      if (this.settleTimers[i] > 0) {
+        this.settleTimers[i] = Math.max(0, this.settleTimers[i] - dt);
       }
     }
 
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i];
-      p.life -= dt;
-      if (p.life <= 0) {
-        this.particles.splice(i, 1);
+    // Cascading line-clear sweep pool (~150ms total)
+    const { boardRect, boardPad, cellSize, step } = this.layout;
+    for (let i = 0; i < 64; i++) {
+      const c = this.clearPool[i];
+      if (!c.active) continue;
+      if (c.delay > 0) {
+        c.delay -= dt;
         continue;
       }
-      p.vy += 320 * dt;
+      if (!c.sparksSpawned) {
+        c.sparksSpawned = true;
+        const cx = boardRect.x + boardPad + c.col * step + cellSize * 0.5;
+        const cy = boardRect.y + boardPad + c.row * step + cellSize * 0.5;
+        this.spawnParticle(cx, cy, c.colorHex, 2);
+      }
+      c.elapsed += dt;
+      if (c.elapsed >= c.duration) {
+        c.active = false;
+      }
+    }
+
+    // Pooled particles (zero allocation)
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      const p = this.particlePool[i];
+      if (!p.active) continue;
+      p.life -= dt;
+      if (p.life <= 0) {
+        p.active = false;
+        continue;
+      }
+      p.vy += 420 * dt;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
-      p.rotation += p.vRot * dt;
     }
 
-    for (let i = this.flashCells.length - 1; i >= 0; i--) {
-      this.flashCells[i].life -= dt;
-      if (this.flashCells[i].life <= 0) this.flashCells.splice(i, 1);
-    }
-
-    for (let i = this.popCells.length - 1; i >= 0; i--) {
-      this.popCells[i].life -= dt;
-      if (this.popCells[i].life <= 0) this.popCells.splice(i, 1);
-    }
-
-    for (let i = this.floatingTexts.length - 1; i >= 0; i--) {
-      const ft = this.floatingTexts[i];
+    // Pooled floating callouts
+    for (let i = 0; i < MAX_CALLOUTS; i++) {
+      const ft = this.calloutPool[i];
+      if (!ft.active) continue;
       ft.life -= dt;
       if (ft.life <= 0) {
-        this.floatingTexts.splice(i, 1);
+        ft.active = false;
         continue;
       }
       ft.y += ft.vy * dt;
-      ft.vy *= Math.pow(0.28, dt);
+      ft.vy *= Math.pow(0.2, dt);
     }
   }
 
   private render(): void {
     const ctx = this.ctx;
-    ctx.save();
-    ctx.scale(this.dpr, this.dpr);
-    ctx.clearRect(0, 0, this.layout.width, this.layout.height);
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-    // Subtle micro screen-shake on 2+ line clears only
+    // Solid opaque fill (zero alpha compositing overhead with { alpha: false })
+    ctx.fillStyle = this.theme.bg;
+    ctx.fillRect(0, 0, this.layout.width, this.layout.height);
+
+    let shakeX = 0;
+    let shakeY = 0;
     if (this.shakeTimer > 0 && this.shakeDuration > 0) {
-      const progress = this.shakeTimer / this.shakeDuration;
-      const amp = this.shakeMagnitude * progress;
-      const ox = (Math.random() - 0.5) * 2 * amp;
-      const oy = (Math.random() - 0.5) * 2 * amp;
-      ctx.translate(ox, oy);
+      const amp = this.shakeMagnitude * (this.shakeTimer / this.shakeDuration);
+      shakeX = (Math.random() - 0.5) * 2 * amp;
+      shakeY = (Math.random() - 0.5) * 2 * amp;
+      ctx.translate(shakeX, shakeY);
     }
 
     this.drawBoard(ctx);
     this.drawDock(ctx);
-    this.drawParticlesAndTexts(ctx);
+    this.drawParticlesAndCallouts(ctx);
     this.drawDraggedPiece(ctx);
-
-    ctx.restore();
-  }
-
-  private drawBlock(
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    size: number,
-    style: BlockStyle,
-    alpha = 1,
-    withGlow = false,
-  ): void {
-    const radius = Math.max(3, size * 0.2);
-    ctx.save();
-    ctx.globalAlpha *= alpha;
-
-    if (withGlow && this.theme.isDark) {
-      ctx.shadowColor = style.glow;
-      ctx.shadowBlur = Math.max(6, size * 0.24);
-    } else if (!this.theme.isDark && alpha > 0.85) {
-      ctx.shadowColor = this.theme.shadowColor;
-      ctx.shadowBlur = Math.max(3, size * 0.14);
-      ctx.shadowOffsetY = 2;
-    }
-
-    // Main gradient body
-    const grad = ctx.createLinearGradient(x, y, x, y + size);
-    grad.addColorStop(0, style.highlight);
-    grad.addColorStop(0.28, style.base);
-    grad.addColorStop(1, style.shade);
-    roundRectPath(ctx, x, y, size, size, radius);
-    ctx.fillStyle = grad;
-    ctx.fill();
-
-    // Remove shadow for internal bevel details
-    ctx.shadowBlur = 0;
-    ctx.shadowOffsetY = 0;
-
-    // Optional procedural wood-grain lines for Madeira theme
-    if (this.theme.woodGrain && size >= 12) {
-      ctx.save();
-      roundRectPath(ctx, x + 1, y + 1, size - 2, size - 2, Math.max(2, radius - 1));
-      ctx.clip();
-      ctx.strokeStyle = 'rgba(42, 24, 12, 0.22)';
-      ctx.lineWidth = 1;
-      for (let line = 0.22; line <= 0.82; line += 0.22) {
-        const ly = y + size * line;
-        ctx.beginPath();
-        ctx.moveTo(x, ly);
-        ctx.bezierCurveTo(x + size * 0.35, ly - 1.5, x + size * 0.65, ly + 1.5, x + size, ly);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // Top specular bevel strip
-    const innerPad = Math.max(2, size * 0.11);
-    const bevelH = Math.max(2, size * 0.18);
-    roundRectPath(ctx, x + innerPad, y + innerPad * 0.8, size - innerPad * 2, bevelH, bevelH * 0.6);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.26)';
-    ctx.fill();
-
-    // Crisp bottom rim
-    roundRectPath(ctx, x + 0.5, y + 0.5, size - 1, size - 1, radius);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    ctx.restore();
   }
 
   private drawBoard(ctx: CanvasRenderingContext2D): void {
-    const { boardRect, boardPad, cellSize, cellGap } = this.layout;
-    const step = cellSize + cellGap;
+    const { boardRect, boardPad, cellSize, step } = this.layout;
+    const originX = boardRect.x + boardPad;
+    const originY = boardRect.y + boardPad;
 
-    // Board container
-    ctx.save();
-    ctx.shadowColor = this.theme.shadowColor;
-    ctx.shadowBlur = this.theme.isDark ? 24 : 18;
-    ctx.shadowOffsetY = this.theme.isDark ? 8 : 6;
-    roundRectPath(ctx, boardRect.x, boardRect.y, boardRect.w, boardRect.h, 18);
-    ctx.fillStyle = this.theme.boardBg;
-    ctx.fill();
-    ctx.restore();
+    // 1 single drawImage for entire board frame + all 64 recessed empty cells!
+    ctx.drawImage(this.sprites.boardSurface, boardRect.x, boardRect.y, boardRect.w, boardRect.h);
 
-    roundRectPath(ctx, boardRect.x, boardRect.y, boardRect.w, boardRect.h, 18);
-    ctx.strokeStyle = this.theme.boardBorder;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
+    // Populate line-clear highlight lookup bitmasks
+    this.clearRowMask.fill(0);
+    this.clearColMask.fill(0);
+    const drag = this.drag;
+    let hasLineHighlight = false;
+    if (drag && drag.hoverValid) {
+      const rows = drag.wouldClearRows;
+      const cols = drag.wouldClearCols;
+      for (let i = 0; i < rows.length; i++) {
+        this.clearRowMask[rows[i]] = 1;
+        hasLineHighlight = true;
+      }
+      for (let i = 0; i < cols.length; i++) {
+        this.clearColMask[cols[i]] = 1;
+        hasLineHighlight = true;
+      }
+    }
 
-    const clearRowSet = new Set<number>(this.drag?.wouldClearRows ?? []);
-    const clearColSet = new Set<number>(this.drag?.wouldClearCols ?? []);
-    const pulse = 0.55 + 0.45 * Math.sin(this.elapsed * 12);
-
-    const pulseBounds =
-      this.activePower === 'pulse' && this.pulseHoverCell
-        ? getPulseArea(this.pulseHoverCell.row, this.pulseHoverCell.col)
-        : null;
-
-    // Empty cell grid & placed blocks
+    // Placed blocks (drawImage ONLY!)
+    const gridSprites = this.sprites.gridBlocks;
+    const board = this.state.board;
     for (let r = 0; r < GRID_SIZE; r++) {
+      const row = board[r];
+      const y = originY + r * step;
       for (let c = 0; c < GRID_SIZE; c++) {
-        const x = boardRect.x + boardPad + c * step;
-        const y = boardRect.y + boardPad + r * step;
-
-        const radius = Math.max(4, cellSize * 0.19);
-        roundRectPath(ctx, x, y, cellSize, cellSize, radius);
-        ctx.fillStyle = this.theme.cellEmpty;
-        ctx.fill();
-        ctx.strokeStyle = this.theme.cellEmptyBorder;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        const colorId = this.state.board[r][c];
-        if (colorId !== null) {
-          const pop = this.popCells.find((p) => p.row === r && p.col === c);
-          const popScale = pop
-            ? 0.86 + 0.14 * (1 - pop.life / pop.maxLife) + Math.sin((1 - pop.life / pop.maxLife) * Math.PI) * 0.08
-            : 1;
-          const bSize = cellSize * popScale;
-          const bx = x + (cellSize - bSize) / 2;
-          const by = y + (cellSize - bSize) / 2;
-          this.drawBlock(ctx, bx, by, bSize, this.theme.blocks[colorId], 1, true);
-        }
-
-        // Illuminate/pulse lines & columns that will be cleared by the current ghost preview
-        if (this.drag?.hoverValid && (clearRowSet.has(r) || clearColSet.has(c))) {
-          ctx.save();
-          roundRectPath(ctx, x - 1, y - 1, cellSize + 2, cellSize + 2, radius);
-          ctx.fillStyle = this.theme.clearHighlight;
-          ctx.globalAlpha = 0.24 + pulse * 0.26;
-          ctx.fill();
-          ctx.globalAlpha = 0.72 + pulse * 0.28;
-          ctx.strokeStyle = this.theme.clearHighlight;
-          ctx.lineWidth = 2;
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        // Pulse 3x3 target zone highlight
-        if (
-          pulseBounds &&
-          r >= pulseBounds.rMin &&
-          r <= pulseBounds.rMax &&
-          c >= pulseBounds.cMin &&
-          c <= pulseBounds.cMax
-        ) {
-          ctx.save();
-          roundRectPath(ctx, x - 1, y - 1, cellSize + 2, cellSize + 2, radius);
-          ctx.fillStyle = this.theme.pulseHighlight;
-          ctx.globalAlpha = 0.22 + pulse * 0.18;
-          ctx.fill();
-          ctx.globalAlpha = 0.9;
-          ctx.strokeStyle = this.theme.pulseHighlight;
-          ctx.lineWidth = 2;
-          ctx.stroke();
-          ctx.restore();
+        const colorId = row[c];
+        if (colorId === null) continue;
+        const x = originX + c * step;
+        const idx = r * GRID_SIZE + c;
+        const settle = this.settleTimers[idx];
+        if (settle > 0) {
+          const t = settle / SETTLE_ANIM_DURATION;
+          const s = 1 + t * 0.06;
+          const sz = cellSize * s;
+          const off = (cellSize - sz) * 0.5;
+          ctx.drawImage(gridSprites[colorId], x + off, y + off, sz, sz);
+        } else {
+          ctx.drawImage(gridSprites[colorId], x, y, cellSize, cellSize);
         }
       }
     }
 
-    // Smart Ghost Preview blocks
-    if (this.drag && this.drag.hoverValid && this.drag.hoverRow !== null && this.drag.hoverCol !== null) {
-      const style = this.theme.blocks[this.drag.piece.color];
-      for (const [dr, dc] of this.drag.piece.cells) {
-        const r = this.drag.hoverRow + dr;
-        const c = this.drag.hoverCol + dc;
-        const x = boardRect.x + boardPad + c * step;
-        const y = boardRect.y + boardPad + r * step;
-        this.drawBlock(ctx, x, y, cellSize, style, 0.36, false);
-        ctx.save();
-        roundRectPath(ctx, x + 1, y + 1, cellSize - 2, cellSize - 2, Math.max(4, cellSize * 0.19));
-        ctx.strokeStyle = style.highlight;
-        ctx.lineWidth = 1.6;
-        ctx.globalAlpha = 0.65;
-        ctx.stroke();
-        ctx.restore();
+    // Cascading line-clear / Zen / Pulse sweep animations
+    const flashSprite = this.sprites.flashBlock;
+    for (let i = 0; i < 64; i++) {
+      const anim = this.clearPool[i];
+      if (!anim.active) continue;
+      const x = originX + anim.col * step;
+      const y = originY + anim.row * step;
+      if (anim.delay > 0) {
+        // Still waiting for cascade wave — show block solidly
+        ctx.drawImage(gridSprites[anim.color], x, y, cellSize, cellSize);
+      } else if (anim.elapsed < CLEAR_FLASH_TIME) {
+        // Crisp white flash frame
+        ctx.drawImage(flashSprite, x, y, cellSize, cellSize);
+      } else {
+        // Rapid shrink out
+        const p = (anim.elapsed - CLEAR_FLASH_TIME) / Math.max(0.01, anim.duration - CLEAR_FLASH_TIME);
+        const scale = Math.max(0, 1 - p * p);
+        const sz = cellSize * scale;
+        const off = (cellSize - sz) * 0.5;
+        ctx.drawImage(gridSprites[anim.color], x + off, y + off, sz, sz);
       }
     }
 
-    // Subtle board pulse border when Pulse 3x3 power is armed
+    // Pulsing line/column completion overlays (cached drawImage!)
+    if (hasLineHighlight) {
+      const pulseAlpha = 0.58 + 0.42 * Math.sin(this.elapsed * 14);
+      ctx.globalAlpha = pulseAlpha;
+      const hlSprite = this.sprites.lineHighlightCell;
+      for (let r = 0; r < GRID_SIZE; r++) {
+        const y = originY + r * step;
+        const rowHit = this.clearRowMask[r] === 1;
+        for (let c = 0; c < GRID_SIZE; c++) {
+          if (rowHit || this.clearColMask[c] === 1) {
+            ctx.drawImage(hlSprite, originX + c * step, y, cellSize, cellSize);
+          }
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // Pulse 3x3 target zone highlight
     if (this.activePower === 'pulse') {
-      ctx.save();
-      roundRectPath(ctx, boardRect.x - 1, boardRect.y - 1, boardRect.w + 2, boardRect.h + 2, 19);
+      if (this.pulseHoverCell) {
+        const bounds = getPulseArea(this.pulseHoverCell.row, this.pulseHoverCell.col);
+        const pSprite = this.sprites.pulseHighlightCell;
+        ctx.globalAlpha = 0.72 + 0.28 * Math.sin(this.elapsed * 12);
+        for (let r = bounds.rMin; r <= bounds.rMax; r++) {
+          const y = originY + r * step;
+          for (let c = bounds.cMin; c <= bounds.cMax; c++) {
+            ctx.drawImage(pSprite, originX + c * step, y, cellSize, cellSize);
+          }
+        }
+        ctx.globalAlpha = 1;
+      }
+
       ctx.strokeStyle = this.theme.pulseHighlight;
-      ctx.lineWidth = 2.2;
-      ctx.globalAlpha = 0.55 + 0.45 * Math.sin(this.elapsed * 8);
-      ctx.stroke();
-      ctx.restore();
+      ctx.lineWidth = 2;
+      ctx.globalAlpha = 0.65 + 0.35 * Math.sin(this.elapsed * 8);
+      strokeRoundRect(ctx, boardRect.x - 1, boardRect.y - 1, boardRect.w + 2, boardRect.h + 2, 13);
+      ctx.globalAlpha = 1;
     }
 
-    // Clear / Zen Relief flash cells
-    for (const fc of this.flashCells) {
-      const t = fc.life / fc.maxLife;
-      const x = boardRect.x + boardPad + fc.col * step;
-      const y = boardRect.y + boardPad + fc.row * step;
-      ctx.save();
-      ctx.globalAlpha = t * 0.9;
-      roundRectPath(ctx, x, y, cellSize, cellSize, Math.max(4, cellSize * 0.19));
-      ctx.fillStyle = fc.color;
-      ctx.fill();
-      ctx.restore();
+    // Magnetic Smart Ghost Preview (single drawImage per cell!)
+    if (drag && drag.hoverValid && drag.ghostInitialized) {
+      const ghostSprite = this.sprites.ghostBlocks[drag.piece.color];
+      const cells = drag.piece.cells;
+      for (let i = 0; i < cells.length; i++) {
+        const gx = drag.ghostX + cells[i][1] * step;
+        const gy = drag.ghostY + cells[i][0] * step;
+        ctx.drawImage(ghostSprite, gx, gy, cellSize, cellSize);
+      }
     }
   }
 
-  private drawPieceCenteredInRect(
+  private drawPieceInSlot(
     ctx: CanvasRenderingContext2D,
     piece: Piece,
     rect: Rect,
-    blockSize: number,
-    alpha = 1,
-    spinAngle = 0,
+    baseBlockSize: number,
+    baseGap: number,
+    alpha: number,
+    spinAngle: number,
   ): void {
-    const gap = Math.max(2, blockSize * 0.12);
-    const step = blockSize + gap;
-    const totalW = piece.cols * step - gap;
-    const totalH = piece.rows * step - gap;
-    const cx = rect.x + rect.w / 2;
-    const cy = rect.y + rect.h / 2;
+    // Clamp only if piece exceeds its proportional slot bounds
+    const maxW = rect.w - 10;
+    const maxH = rect.h - 10;
+    const rawStep = baseBlockSize + baseGap;
+    const rawW = piece.cols * rawStep - baseGap;
+    const rawH = piece.rows * rawStep - baseGap;
+    const fitScale = Math.min(1, maxW / rawW, maxH / rawH);
 
-    ctx.save();
-    ctx.translate(cx, cy);
-    if (spinAngle !== 0) ctx.rotate(spinAngle);
-    ctx.translate(-totalW / 2, -totalH / 2);
+    const drawSize = baseBlockSize * fitScale;
+    const drawGap = baseGap * fitScale;
+    const drawStep = drawSize + drawGap;
+    const totalW = piece.cols * drawStep - drawGap;
+    const totalH = piece.rows * drawStep - drawGap;
+    const cx = rect.x + rect.w * 0.5;
+    const cy = rect.y + rect.h * 0.5;
 
-    const style = this.theme.blocks[piece.color];
-    for (const [r, c] of piece.cells) {
-      this.drawBlock(ctx, c * step, r * step, blockSize, style, alpha, false);
+    const sprite = this.sprites.trayBlocks[piece.color];
+    const cells = piece.cells;
+
+    if (alpha !== 1) ctx.globalAlpha = alpha;
+    if (spinAngle !== 0) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(spinAngle);
+      const sx = -totalW * 0.5;
+      const sy = -totalH * 0.5;
+      for (let i = 0; i < cells.length; i++) {
+        ctx.drawImage(sprite, sx + cells[i][1] * drawStep, sy + cells[i][0] * drawStep, drawSize, drawSize);
+      }
+      ctx.restore();
+    } else {
+      const sx = cx - totalW * 0.5;
+      const sy = cy - totalH * 0.5;
+      for (let i = 0; i < cells.length; i++) {
+        ctx.drawImage(sprite, sx + cells[i][1] * drawStep, sy + cells[i][0] * drawStep, drawSize, drawSize);
+      }
     }
-    ctx.restore();
+    if (alpha !== 1) ctx.globalAlpha = 1;
   }
 
   private drawDock(ctx: CanvasRenderingContext2D): void {
-    const { dockRect, traySlots, holdRect, cellSize, trayBlockScale } = this.layout;
-    const previewBlockSize = Math.max(10, cellSize * trayBlockScale);
+    const { dockRect, traySlots, holdRect, holdContentRect, trayCellSize, trayCellGap } = this.layout;
     const rotateArmed = this.activePower === 'rotate';
-    const pulse = 0.5 + 0.5 * Math.sin(this.elapsed * 8);
 
-    // Dock background container
-    roundRectPath(ctx, dockRect.x, dockRect.y, dockRect.w, dockRect.h, 16);
-    ctx.fillStyle = this.theme.dockBg;
-    ctx.fill();
-    ctx.strokeStyle = this.theme.dockBorder;
-    ctx.lineWidth = 1;
-    ctx.stroke();
+    // 1 single drawImage for dock container, divider, and RESERVA card
+    ctx.drawImage(this.sprites.dockSurface, dockRect.x, dockRect.y, dockRect.w, dockRect.h);
 
-    // 3 Tray Slots
+    const drag = this.drag;
+    const tray = this.state.tray;
+
+    // 3 Tray pieces
     for (let i = 0; i < 3; i++) {
       const slot = traySlots[i];
-      const piece = this.state.tray[i];
-      const isDragged =
-        this.drag?.source.kind === 'tray' && this.drag.source.index === i;
+      const piece = tray[i];
+      if (!piece) continue;
+      if (drag && drag.source.kind === 'tray' && drag.source.index === i) continue;
 
-      if (rotateArmed && piece && !piece.symmetric) {
-        ctx.save();
-        roundRectPath(ctx, slot.x, slot.y, slot.w, slot.h, 12);
-        ctx.fillStyle = this.theme.accent;
-        ctx.globalAlpha = 0.08 + pulse * 0.08;
-        ctx.fill();
-        ctx.globalAlpha = 0.65 + pulse * 0.35;
+      if (rotateArmed && !piece.symmetric) {
         ctx.strokeStyle = this.theme.accent;
         ctx.lineWidth = 1.6;
-        ctx.stroke();
-        ctx.restore();
+        ctx.globalAlpha = 0.65 + 0.35 * Math.sin(this.elapsed * 9);
+        strokeRoundRect(ctx, slot.x + 1, slot.y + 1, slot.w - 2, slot.h - 2, 10);
+        ctx.globalAlpha = 1;
       }
 
-      if (piece && !isDragged) {
-        const spin =
-          this.rotateSpinSlot &&
-          this.rotateSpinSlot.source.kind === 'tray' &&
-          this.rotateSpinSlot.source.index === i
-            ? (1 - this.rotateSpinSlot.progress) * (-Math.PI / 2)
-            : 0;
-        const alpha = rotateArmed && piece.symmetric ? 0.35 : 1;
-        this.drawPieceCenteredInRect(ctx, piece, slot, previewBlockSize, alpha, spin);
+      const spin =
+        this.rotateSpinSlot &&
+        this.rotateSpinSlot.source.kind === 'tray' &&
+        this.rotateSpinSlot.source.index === i
+          ? (1 - this.rotateSpinSlot.progress) * (-Math.PI / 2)
+          : 0;
+      const alpha = rotateArmed && piece.symmetric ? 0.35 : 1;
 
-        if (rotateArmed && !piece.symmetric) {
-          ctx.save();
-          ctx.fillStyle = this.theme.accent;
-          ctx.font = '700 13px Outfit, system-ui, sans-serif';
-          ctx.textAlign = 'right';
-          ctx.textBaseline = 'top';
-          ctx.fillText('↻', slot.x + slot.w - 6, slot.y + 4);
-          ctx.restore();
-        }
+      this.drawPieceInSlot(ctx, piece, slot, trayCellSize, trayCellGap, alpha, spin);
+
+      if (rotateArmed && !piece.symmetric) {
+        ctx.fillStyle = this.theme.accent;
+        ctx.font = '700 13px Outfit, system-ui, sans-serif';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'top';
+        ctx.fillText('↻', slot.x + slot.w - 5, slot.y + 3);
       }
     }
 
-    // Subtle divider between tray & hold
-    const divX = holdRect.x - 5;
-    ctx.save();
-    ctx.strokeStyle = this.theme.dockBorder;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(divX, dockRect.y + 14);
-    ctx.lineTo(divX, dockRect.y + dockRect.h - 14);
-    ctx.stroke();
-    ctx.restore();
-
-    // Hold ("RESERVA") Slot
-    const hoveringHold = Boolean(this.drag?.hoverHold);
-    const holdDisabledForStore =
-      this.state.holdUsedThisRound && this.drag?.source.kind === 'tray';
-
-    ctx.save();
-    roundRectPath(ctx, holdRect.x, holdRect.y, holdRect.w, holdRect.h, 12);
-    ctx.fillStyle = this.theme.holdBg;
-    ctx.fill();
+    // RESERVA (Hold) slot border & dynamic status
+    const hoveringHold = Boolean(drag && drag.hoverHold);
+    const holdBlocked = this.state.holdUsedThisRound && drag?.source.kind === 'tray';
 
     if (hoveringHold) {
-      ctx.strokeStyle = holdDisabledForStore ? this.theme.danger : this.theme.accent;
-      ctx.lineWidth = 2.2;
-      ctx.fillStyle = holdDisabledForStore ? this.theme.danger : this.theme.accent;
+      ctx.fillStyle = holdBlocked ? this.theme.danger : this.theme.accent;
       ctx.globalAlpha = 0.14;
-      ctx.fill();
+      ctx.fillRect(holdRect.x + 1, holdRect.y + 1, holdRect.w - 2, holdRect.h - 2);
       ctx.globalAlpha = 1;
-      ctx.stroke();
+      ctx.strokeStyle = holdBlocked ? this.theme.danger : this.theme.accent;
+      ctx.lineWidth = 2;
+      strokeRoundRect(ctx, holdRect.x, holdRect.y, holdRect.w, holdRect.h, 10);
     } else if (this.holdPulseTimer > 0) {
       ctx.strokeStyle = this.theme.accent;
-      ctx.lineWidth = 2.2;
-      ctx.stroke();
+      ctx.lineWidth = 2;
+      strokeRoundRect(ctx, holdRect.x, holdRect.y, holdRect.w, holdRect.h, 10);
     } else if (rotateArmed && this.state.hold && !this.state.hold.symmetric) {
       ctx.strokeStyle = this.theme.accent;
       ctx.lineWidth = 1.6;
-      ctx.stroke();
+      strokeRoundRect(ctx, holdRect.x, holdRect.y, holdRect.w, holdRect.h, 10);
     } else {
       ctx.strokeStyle = this.theme.holdBorder;
-      ctx.lineWidth = 1.3;
+      ctx.lineWidth = 1.25;
       if (!this.state.hold) ctx.setLineDash([4, 4]);
-      ctx.stroke();
+      strokeRoundRect(ctx, holdRect.x + 0.5, holdRect.y + 0.5, holdRect.w - 1, holdRect.h - 1, 10);
+      if (!this.state.hold) ctx.setLineDash([]);
     }
-    ctx.restore();
 
-    // Hold header label
-    ctx.save();
-    ctx.font = '700 9px Outfit, system-ui, sans-serif';
+    // Hold label
+    ctx.font = '700 8.5px Outfit, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     ctx.fillStyle = hoveringHold
-      ? holdDisabledForStore
+      ? holdBlocked
         ? this.theme.danger
         : this.theme.accent
       : this.theme.textMuted;
-    ctx.fillText('RESERVA', holdRect.x + holdRect.w / 2, holdRect.y + 5);
-    ctx.restore();
+    ctx.fillText('RESERVA', holdRect.x + holdRect.w * 0.5, holdRect.y + 4);
 
-    const holdContentRect: Rect = {
-      x: holdRect.x,
-      y: holdRect.y + 12,
-      w: holdRect.w,
-      h: holdRect.h - 22,
-    };
-
-    const isHoldDragged = this.drag?.source.kind === 'hold';
+    // Hold piece or empty "+"
+    const isHoldDragged = drag?.source.kind === 'hold';
     if (this.state.hold && !isHoldDragged) {
       const spin =
         this.rotateSpinSlot && this.rotateSpinSlot.source.kind === 'hold'
           ? (1 - this.rotateSpinSlot.progress) * (-Math.PI / 2)
           : 0;
       const alpha = rotateArmed && this.state.hold.symmetric ? 0.35 : 1;
-      this.drawPieceCenteredInRect(
+      this.drawPieceInSlot(
         ctx,
         this.state.hold,
         holdContentRect,
-        previewBlockSize * 0.92,
+        trayCellSize * 0.9,
+        trayCellGap,
         alpha,
         spin,
       );
       if (rotateArmed && !this.state.hold.symmetric) {
-        ctx.save();
         ctx.fillStyle = this.theme.accent;
         ctx.font = '700 12px Outfit, system-ui, sans-serif';
         ctx.textAlign = 'right';
         ctx.textBaseline = 'top';
-        ctx.fillText('↻', holdRect.x + holdRect.w - 5, holdRect.y + 14);
-        ctx.restore();
+        ctx.fillText('↻', holdRect.x + holdRect.w - 4, holdRect.y + 13);
       }
     } else if (!this.state.hold) {
-      ctx.save();
       ctx.strokeStyle = this.theme.textMuted;
       ctx.globalAlpha = 0.28;
       ctx.lineWidth = 1.6;
-      const cx = holdContentRect.x + holdContentRect.w / 2;
-      const cy = holdContentRect.y + holdContentRect.h / 2;
+      const cx = holdContentRect.x + holdContentRect.w * 0.5;
+      const cy = holdContentRect.y + holdContentRect.h * 0.5;
       ctx.beginPath();
       ctx.moveTo(cx - 7, cy);
       ctx.lineTo(cx + 7, cy);
       ctx.moveTo(cx, cy - 7);
       ctx.lineTo(cx, cy + 7);
       ctx.stroke();
-      ctx.restore();
+      ctx.globalAlpha = 1;
     }
 
-    // Hold footer state badge ("USADO" / "1x")
-    ctx.save();
-    ctx.font = '600 8.5px Outfit, system-ui, sans-serif';
+    // Hold footer state badge
+    ctx.font = '600 8px Outfit, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     ctx.fillStyle = this.state.holdUsedThisRound ? this.theme.danger : this.theme.textMuted;
-    ctx.globalAlpha = this.state.holdUsedThisRound ? 0.85 : 0.65;
+    ctx.globalAlpha = this.state.holdUsedThisRound ? 0.88 : 0.65;
     ctx.fillText(
       this.state.holdUsedThisRound ? 'USADO' : '1x / rodada',
-      holdRect.x + holdRect.w / 2,
+      holdRect.x + holdRect.w * 0.5,
       holdRect.y + holdRect.h - 4,
     );
-    ctx.restore();
+    ctx.globalAlpha = 1;
   }
 
-  private drawParticlesAndTexts(ctx: CanvasRenderingContext2D): void {
-    for (const p of this.particles) {
-      const alpha = Math.max(0, p.life / p.maxLife);
-      ctx.save();
+  private drawParticlesAndCallouts(ctx: CanvasRenderingContext2D): void {
+    // Pooled particles drawn strictly with fillRect (zero save/restore, zero paths!)
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      const p = this.particlePool[i];
+      if (!p.active) continue;
+      const alpha = p.life / p.maxLife;
+      const sz = p.size * (0.45 + alpha * 0.55);
       ctx.globalAlpha = alpha;
-      ctx.translate(p.x, p.y);
-      ctx.rotate(p.rotation);
       ctx.fillStyle = p.color;
-      const half = p.size / 2;
-      if (p.shape === 'square') {
-        ctx.fillRect(-half, -half, p.size, p.size);
-      } else if (p.shape === 'diamond') {
-        ctx.beginPath();
-        ctx.moveTo(0, -half * 1.15);
-        ctx.lineTo(half * 1.15, 0);
-        ctx.lineTo(0, half * 1.15);
-        ctx.lineTo(-half * 1.15, 0);
-        ctx.closePath();
-        ctx.fill();
-      } else {
-        ctx.beginPath();
-        ctx.moveTo(0, -half * 1.1);
-        ctx.lineTo(half * 1.05, half * 0.9);
-        ctx.lineTo(-half * 1.05, half * 0.9);
-        ctx.closePath();
-        ctx.fill();
-      }
-      ctx.restore();
+      ctx.fillRect(p.x - sz * 0.5, p.y - sz * 0.5, sz, sz);
     }
+    ctx.globalAlpha = 1;
 
-    for (const ft of this.floatingTexts) {
+    // Pooled floating callouts
+    const strokeColor = this.theme.isDark ? 'rgba(8, 11, 16, 0.88)' : 'rgba(255, 255, 255, 0.94)';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 4;
+    for (let i = 0; i < MAX_CALLOUTS; i++) {
+      const ft = this.calloutPool[i];
+      if (!ft.active) continue;
       const progress = 1 - ft.life / ft.maxLife;
-      const alpha = progress < 0.7 ? 1 : Math.max(0, (1 - progress) / 0.3);
-      const pop = progress < 0.14 ? 0.65 + (progress / 0.14) * 0.45 : 1.0;
-      const fontSize = Math.round(19 * ft.scale * pop);
-
-      ctx.save();
+      const alpha = progress < 0.65 ? 1 : Math.max(0, (1 - progress) / 0.35);
       ctx.globalAlpha = alpha;
-      ctx.font = `800 ${fontSize}px Outfit, system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.lineWidth = 4;
-      ctx.strokeStyle = this.theme.isDark ? 'rgba(8, 11, 16, 0.85)' : 'rgba(255, 255, 255, 0.92)';
+      ctx.font = `800 ${ft.fontSize}px Outfit, system-ui, sans-serif`;
+      ctx.strokeStyle = strokeColor;
       ctx.strokeText(ft.text, ft.x, ft.y);
       ctx.fillStyle = ft.color;
       ctx.fillText(ft.text, ft.x, ft.y);
-      ctx.restore();
     }
+    ctx.globalAlpha = 1;
   }
 
   private drawDraggedPiece(ctx: CanvasRenderingContext2D): void {
-    if (!this.drag) return;
+    const drag = this.drag;
+    if (!drag) return;
+
     const { cellSize, cellGap } = this.layout;
-    const blockSize = cellSize * this.drag.visualScale;
-    const gap = cellGap * this.drag.visualScale;
+    const scale = drag.visualScale;
+    const blockSize = cellSize * scale;
+    const gap = cellGap * scale;
     const step = blockSize + gap;
-    const pieceW = this.drag.piece.cols * step - gap;
-    const pieceH = this.drag.piece.rows * step - gap;
+    const pieceW = drag.piece.cols * step - gap;
+    const pieceH = drag.piece.rows * step - gap;
 
-    const cx = this.drag.pointerX;
-    const cy = this.drag.pointerY + this.drag.offsetY;
-    const startX = cx - pieceW / 2;
-    const startY = cy - pieceH / 2;
-    const style = this.theme.blocks[this.drag.piece.color];
+    // 1:1 instant follow at pointerX, pointerY + touch offset
+    const startX = drag.pointerX - pieceW * 0.5;
+    const startY = drag.pointerY + drag.offsetY - pieceH * 0.5;
 
-    ctx.save();
-    for (const [r, c] of this.drag.piece.cells) {
-      const bx = startX + c * step;
-      const by = startY + r * step;
-      this.drawBlock(ctx, bx, by, blockSize, style, 0.95, true);
+    const sprite = this.sprites.gridBlocks[drag.piece.color];
+    const cells = drag.piece.cells;
+    for (let i = 0; i < cells.length; i++) {
+      ctx.drawImage(
+        sprite,
+        startX + cells[i][1] * step,
+        startY + cells[i][0] * step,
+        blockSize,
+        blockSize,
+      );
     }
-    ctx.restore();
   }
 }
-
-export type { ColorId };

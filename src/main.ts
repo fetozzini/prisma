@@ -27,6 +27,11 @@ let bannerTimer: number | null = null;
 const sound = new SoundEngine(persisted.soundEnabled);
 let currentTheme = applyTheme(persisted.theme);
 
+// Wake Web Audio pipeline immediately on very first user touch anywhere
+const warmAudioOnce = () => sound.unlock();
+window.addEventListener('pointerdown', warmAudioOnce, { capture: true, passive: true, once: true });
+window.addEventListener('touchstart', warmAudioOnce, { capture: true, passive: true, once: true });
+
 const btnMode = requireEl<HTMLButtonElement>('btn-mode');
 const btnTheme = requireEl<HTMLButtonElement>('btn-theme');
 const btnSound = requireEl<HTMLButtonElement>('btn-sound');
@@ -62,6 +67,20 @@ const btnRestartConfirm = requireEl<HTMLButtonElement>('btn-restart-confirm');
 
 const canvas = requireEl<HTMLCanvasElement>('game-canvas');
 
+// Memoized HUD snapshot so DOM nodes are only mutated when their value changes
+const prevHud = {
+  score: -1,
+  best: -1,
+  combo: -1,
+  energy: -1,
+  energyReady: false,
+  energyInit: false,
+  mode: '',
+  theme: '',
+  sound: null as boolean | null,
+  gameover: null as boolean | null,
+};
+
 function getState(): GameState {
   return persisted.sessions[persisted.activeMode];
 }
@@ -76,13 +95,14 @@ function setState(next: GameState): void {
   syncHUD(next);
 }
 
-function showTransientBanner(message: string, ms = 2200): void {
+function showTransientBanner(message: string, ms = 1600): void {
   if (bannerTimer !== null) {
     window.clearTimeout(bannerTimer);
     bannerTimer = null;
   }
   statusBannerText.textContent = message;
   btnCancelPower.classList.add('hidden');
+  statusBanner.classList.add('transient');
   statusBanner.classList.remove('hidden');
   bannerTimer = window.setTimeout(() => {
     bannerTimer = null;
@@ -99,12 +119,13 @@ function syncPowerBanner(): void {
     window.clearTimeout(bannerTimer);
     bannerTimer = null;
   }
+  statusBanner.classList.remove('transient');
   if (activePower === 'rotate') {
-    statusBannerText.textContent = 'Toque em uma peça da bandeja ou reserva para girar 90°';
+    statusBannerText.textContent = 'Toque em uma peça para girar 90°';
     btnCancelPower.classList.remove('hidden');
     statusBanner.classList.remove('hidden');
   } else if (activePower === 'pulse') {
-    statusBannerText.textContent = 'Toque no tabuleiro para limpar uma área 3x3';
+    statusBannerText.textContent = 'Toque no tabuleiro para limpar 3x3';
     btnCancelPower.classList.remove('hidden');
     statusBanner.classList.remove('hidden');
   } else {
@@ -124,62 +145,92 @@ function setActivePower(power: PowerType | null): void {
   syncPowerBanner();
 }
 
-function pulseScoreElement(): void {
-  scoreEl.classList.remove('pop');
-  void scoreEl.offsetWidth;
-  scoreEl.classList.add('pop');
-  window.setTimeout(() => scoreEl.classList.remove('pop'), 170);
-}
-
 function syncHUD(state: GameState): void {
-  btnMode.textContent = state.mode === 'classic' ? 'Clássico' : 'Zen';
-  btnTheme.textContent = currentTheme.shortLabel;
+  if (prevHud.mode !== state.mode) {
+    prevHud.mode = state.mode;
+    btnMode.textContent = state.mode === 'classic' ? 'Clássico' : 'Zen';
+  }
 
-  btnSound.setAttribute('aria-pressed', String(persisted.soundEnabled));
-  iconSoundOn.classList.toggle('hidden', !persisted.soundEnabled);
-  iconSoundOff.classList.toggle('hidden', persisted.soundEnabled);
+  if (prevHud.theme !== currentTheme.id) {
+    prevHud.theme = currentTheme.id;
+    btnTheme.textContent = currentTheme.shortLabel;
+  }
 
-  scoreEl.textContent = state.score.toLocaleString('pt-BR');
-  bestEl.textContent = persisted.bestScores[state.mode].toLocaleString('pt-BR');
+  if (prevHud.sound !== persisted.soundEnabled) {
+    prevHud.sound = persisted.soundEnabled;
+    btnSound.setAttribute('aria-pressed', String(persisted.soundEnabled));
+    iconSoundOn.classList.toggle('hidden', !persisted.soundEnabled);
+    iconSoundOff.classList.toggle('hidden', persisted.soundEnabled);
+  }
 
-  if (state.combo >= 2) {
-    comboBadge.textContent = `COMBO x${state.combo}`;
-    comboBadge.classList.remove('hidden');
-  } else {
-    comboBadge.classList.add('hidden');
+  if (prevHud.score !== state.score) {
+    prevHud.score = state.score;
+    scoreEl.textContent = state.score.toLocaleString('pt-BR');
+  }
+
+  const best = persisted.bestScores[state.mode];
+  if (prevHud.best !== best) {
+    prevHud.best = best;
+    bestEl.textContent = best.toLocaleString('pt-BR');
+  }
+
+  if (prevHud.combo !== state.combo) {
+    prevHud.combo = state.combo;
+    if (state.combo >= 2) {
+      comboBadge.textContent = `x${state.combo}`;
+      comboBadge.classList.remove('hidden');
+    } else {
+      comboBadge.classList.add('hidden');
+    }
   }
 
   const energy = Math.round(state.energy);
   const energyReady = energy >= 100 && state.status === 'playing';
-  energyFill.style.width = `${energy}%`;
-  energyTrack.setAttribute('aria-valuenow', String(energy));
-  energyTrack.classList.toggle('ready', energyReady);
-  energyLabel.textContent = energyReady ? 'PODER PRONTO ✦' : `${energy}%`;
 
-  btnPowerRotate.disabled = !energyReady;
-  btnPowerRotate.classList.toggle('ready', energyReady);
-  btnPowerPulse.disabled = !energyReady;
-  btnPowerPulse.classList.toggle('ready', energyReady);
-
-  if (!energyReady && activePower !== null) {
-    activePower = null;
-    view.setActivePower(null);
-    btnPowerRotate.classList.remove('active');
-    btnPowerPulse.classList.remove('active');
-    btnPowerRotate.setAttribute('aria-pressed', 'false');
-    btnPowerPulse.setAttribute('aria-pressed', 'false');
-    syncPowerBanner();
+  if (prevHud.energy !== energy || !prevHud.energyInit) {
+    prevHud.energy = energy;
+    energyFill.style.width = `${energy}%`;
+    energyTrack.setAttribute('aria-valuenow', String(energy));
   }
 
-  // Game Over modal (Classic mode only)
-  if (state.status === 'gameover' && state.mode === 'classic') {
-    goScore.textContent = state.score.toLocaleString('pt-BR');
-    goBest.textContent = persisted.bestScores.classic.toLocaleString('pt-BR');
-    goLines.textContent = state.linesClearedTotal.toLocaleString('pt-BR');
-    goMaxCombo.textContent = `x${state.maxCombo}`;
-    modalGameOver.classList.remove('hidden');
-  } else {
-    modalGameOver.classList.add('hidden');
+  if (prevHud.energyReady !== energyReady || !prevHud.energyInit) {
+    prevHud.energyReady = energyReady;
+    energyTrack.classList.toggle('ready', energyReady);
+    energyLabel.textContent = energyReady ? 'PRONTO ✦' : `${energy}%`;
+    btnPowerRotate.disabled = !energyReady;
+    btnPowerRotate.classList.toggle('ready', energyReady);
+    btnPowerPulse.disabled = !energyReady;
+    btnPowerPulse.classList.toggle('ready', energyReady);
+
+    if (!energyReady && activePower !== null) {
+      activePower = null;
+      view.setActivePower(null);
+      btnPowerRotate.classList.remove('active');
+      btnPowerPulse.classList.remove('active');
+      btnPowerRotate.setAttribute('aria-pressed', 'false');
+      btnPowerPulse.setAttribute('aria-pressed', 'false');
+      syncPowerBanner();
+    }
+  } else if (prevHud.energy !== energy && !energyReady) {
+    energyLabel.textContent = `${energy}%`;
+  }
+  if (!energyReady && energyLabel.textContent !== `${energy}%`) {
+    energyLabel.textContent = `${energy}%`;
+  }
+  prevHud.energyInit = true;
+
+  const isGameOver = state.status === 'gameover' && state.mode === 'classic';
+  if (prevHud.gameover !== isGameOver) {
+    prevHud.gameover = isGameOver;
+    if (isGameOver) {
+      goScore.textContent = state.score.toLocaleString('pt-BR');
+      goBest.textContent = persisted.bestScores.classic.toLocaleString('pt-BR');
+      goLines.textContent = state.linesClearedTotal.toLocaleString('pt-BR');
+      goMaxCombo.textContent = `x${state.maxCombo}`;
+      modalGameOver.classList.remove('hidden');
+    } else {
+      modalGameOver.classList.add('hidden');
+    }
   }
 }
 
@@ -201,7 +252,6 @@ const view = new PrismaCanvasView(canvas, getState(), currentTheme, {
 
     setState(res.state);
     view.triggerPlacementPop(res.placedCells);
-    pulseScoreElement();
 
     const linesCleared = res.clearedRows.length + res.clearedCols.length;
     if (linesCleared > 0) {
@@ -213,6 +263,8 @@ const view = new PrismaCanvasView(canvas, getState(), currentTheme, {
         res.callouts.filter((c) => !c.includes('ZEN')),
         res.pointsEarned,
         'clear',
+        res.clearedRows,
+        res.clearedCols,
       );
     } else {
       sound.playPlace();
@@ -242,7 +294,7 @@ const view = new PrismaCanvasView(canvas, getState(), currentTheme, {
       sound.playInvalid();
       haptics.invalid();
       if (res.rejectedReason === 'already_used') {
-        showTransientBanner('Reserva já usada nesta rodada — complete a bandeja para liberar.');
+        showTransientBanner('Reserva usada nesta rodada.');
         view.triggerHoldPulse();
       }
       return;
@@ -278,7 +330,7 @@ const view = new PrismaCanvasView(canvas, getState(), currentTheme, {
       sound.playInvalid();
       haptics.invalid();
       if (res.reason === 'symmetric') {
-        showTransientBanner('Peça simétrica — escolha outra peça (energia preservada).');
+        showTransientBanner('Peça simétrica (energia preservada).');
       }
       return;
     }
@@ -310,7 +362,6 @@ const view = new PrismaCanvasView(canvas, getState(), currentTheme, {
     setState(res.state);
     sound.playPulse();
     haptics.power();
-    pulseScoreElement();
     view.triggerClearFX(
       res.clearedCells,
       2,
@@ -334,7 +385,7 @@ function switchMode(nextMode: GameMode): void {
   savePersistedData(persisted);
   view.setState(getState());
   syncHUD(getState());
-  showTransientBanner(`Modo ${nextMode === 'classic' ? 'Clássico' : 'Zen'} ativo`, 1500);
+  showTransientBanner(`Modo ${nextMode === 'classic' ? 'Clássico' : 'Zen'}`, 1200);
 }
 
 function restartCurrentMode(): void {
@@ -347,7 +398,6 @@ function restartCurrentMode(): void {
   sound.playPickup();
 }
 
-// Button listeners
 btnMode.addEventListener('click', () => {
   switchMode(persisted.activeMode === 'classic' ? 'zen' : 'classic');
 });
@@ -360,7 +410,7 @@ btnTheme.addEventListener('click', () => {
   view.setTheme(currentTheme);
   savePersistedData(persisted);
   syncHUD(getState());
-  showTransientBanner(`Tema: ${THEMES[nextThemeId].label}`, 1300);
+  showTransientBanner(THEMES[nextThemeId].label, 1100);
 });
 
 btnSound.addEventListener('click', () => {
@@ -410,7 +460,6 @@ btnGoZen.addEventListener('click', () => {
   switchMode('zen');
 });
 
-// Extra auto-save hooks on backgrounding/tab close
 window.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
     savePersistedData(persisted);
@@ -418,7 +467,6 @@ window.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('pagehide', () => savePersistedData(persisted));
 
-// Keyboard shortcut: Escape cancels armed power or modal
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (activePower) setActivePower(null);
@@ -429,5 +477,5 @@ window.addEventListener('keydown', (e) => {
 // Initial paint
 syncHUD(getState());
 
-// Register PWA service worker for 100% offline play
+// Register PWA service worker
 registerSW({ immediate: true });

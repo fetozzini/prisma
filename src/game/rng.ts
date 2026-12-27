@@ -28,6 +28,76 @@ export function pieceFitsAnywhere(
   return false;
 }
 
+export interface MagneticSnapResult {
+  row: number;
+  col: number;
+  magnetized: boolean;
+}
+
+export function findMagneticPlacement(
+  board: (ColorId | null)[][],
+  cells: readonly CellOffset[],
+  pieceRows: number,
+  pieceCols: number,
+  floatRow: number,
+  floatCol: number,
+  margin = 0.35,
+): MagneticSnapResult | null {
+  const maxRow = GRID_SIZE - pieceRows;
+  const maxCol = GRID_SIZE - pieceCols;
+
+  if (
+    floatRow < -0.5 - margin ||
+    floatCol < -0.5 - margin ||
+    floatRow > maxRow + 0.5 + margin ||
+    floatCol > maxCol + 0.5 + margin
+  ) {
+    return null;
+  }
+
+  const r0 = Math.max(0, Math.min(maxRow, Math.round(floatRow)));
+  const c0 = Math.max(0, Math.min(maxCol, Math.round(floatCol)));
+
+  const edgeDist0 = Math.hypot(
+    Math.max(0, Math.abs(floatRow - r0) - 0.5),
+    Math.max(0, Math.abs(floatCol - c0) - 0.5),
+  );
+  if (edgeDist0 <= margin && canPlacePiece(board, cells, r0, c0)) {
+    return { row: r0, col: c0, magnetized: false };
+  }
+
+  let bestR = -1;
+  let bestC = -1;
+  let bestCenterDist = Infinity;
+
+  const rStart = Math.max(0, r0 - 1);
+  const rEnd = Math.min(maxRow, r0 + 1);
+  const cStart = Math.max(0, c0 - 1);
+  const cEnd = Math.min(maxCol, c0 + 1);
+
+  for (let r = rStart; r <= rEnd; r++) {
+    const excessR = Math.max(0, Math.abs(floatRow - r) - 0.5);
+    for (let c = cStart; c <= cEnd; c++) {
+      if (r === r0 && c === c0) continue;
+      const excessC = Math.max(0, Math.abs(floatCol - c) - 0.5);
+      const edgeDist = Math.hypot(excessR, excessC);
+      if (edgeDist > margin) continue;
+      if (!canPlacePiece(board, cells, r, c)) continue;
+      const centerDist = Math.hypot(floatRow - r, floatCol - c);
+      if (centerDist < bestCenterDist) {
+        bestCenterDist = centerDist;
+        bestR = r;
+        bestC = c;
+      }
+    }
+  }
+
+  if (bestR !== -1) {
+    return { row: bestR, col: bestC, magnetized: true };
+  }
+  return null;
+}
+
 export function previewPlacement(
   board: (ColorId | null)[][],
   piece: Piece,

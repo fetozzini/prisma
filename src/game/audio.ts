@@ -1,4 +1,4 @@
-// Procedural Web Audio API synthesizer — soft marimba/kalimba palette (no external files)
+// Pre-warmed low-latency procedural Web Audio synthesizer (zero external files)
 
 const PENTATONIC_HZ = [
   261.63, // C4
@@ -16,7 +16,10 @@ const PENTATONIC_HZ = [
 
 export class SoundEngine {
   private ctx: AudioContext | null = null;
+  private masterFilter: BiquadFilterNode | null = null;
+  private masterGain: GainNode | null = null;
   private enabled = true;
+  private warmed = false;
 
   constructor(initialEnabled = true) {
     this.enabled = initialEnabled;
@@ -36,87 +39,103 @@ export class SoundEngine {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
+      if (!AudioCtx) return;
+      try {
+        this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+      } catch {
         this.ctx = new AudioCtx();
       }
+      // Persistent master signal chain — reused across every sound event
+      this.masterFilter = this.ctx.createBiquadFilter();
+      this.masterFilter.type = 'lowpass';
+      this.masterFilter.frequency.value = 2100;
+      this.masterFilter.Q.value = 0.7;
+
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = 0.85;
+
+      this.masterFilter.connect(this.masterGain);
+      this.masterGain.connect(this.ctx.destination);
     }
-    if (this.ctx && this.ctx.state === 'suspended') {
+
+    if (this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {});
     }
+
+    // Play a 1-sample silent buffer once to wake iOS/Android hardware output immediately
+    if (!this.warmed && this.ctx) {
+      this.warmed = true;
+      try {
+        const buffer = this.ctx.createBuffer(1, 1, 22050);
+        const source = this.ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(this.ctx.destination);
+        source.start(0);
+      } catch {
+        // Ignore silent warm-up failures
+      }
+    }
   }
 
-  private getContext(): AudioContext | null {
-    if (!this.enabled) return null;
-    if (!this.ctx) this.unlock();
-    if (!this.ctx || this.ctx.state !== 'running') return null;
-    return this.ctx;
-  }
-
-  private playMarimbaNote(
+  private playTone(
     freq: number,
     delay: number,
     duration: number,
     volume: number,
-    overtoneRatio = 3.0,
-    filterCutoff = 1800,
+    type: OscillatorType = 'sine',
+    pitchEndFreq?: number,
   ): void {
-    const ctx = this.getContext();
-    if (!ctx) return;
+    if (!this.enabled) return;
+    if (!this.ctx || !this.masterFilter) {
+      this.unlock();
+    }
+    const ctx = this.ctx;
+    const target = this.masterFilter;
+    if (!ctx || !target || ctx.state !== 'running') return;
 
     const now = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
 
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(filterCutoff, now);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(400, filterCutoff * 0.45), now + duration);
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
+    if (pitchEndFreq !== undefined && pitchEndFreq > 0) {
+      osc.frequency.exponentialRampToValueAtTime(pitchEndFreq, now + duration);
+    }
 
-    const masterGain = ctx.createGain();
-    masterGain.gain.setValueAtTime(0.0001, now);
-    masterGain.gain.linearRampToValueAtTime(volume, now + 0.008);
-    masterGain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(volume, now + 0.003);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
 
-    // Fundamental sine (warm woody body)
-    const osc1 = ctx.createOscillator();
-    osc1.type = 'sine';
-    osc1.frequency.setValueAtTime(freq, now);
+    osc.connect(gain);
+    gain.connect(target);
 
-    // Fast-decay wooden overtone (kalimba/marimba transient)
-    const osc2 = ctx.createOscillator();
-    osc2.type = 'triangle';
-    osc2.frequency.setValueAtTime(freq * overtoneRatio, now);
-    const overtoneGain = ctx.createGain();
-    overtoneGain.gain.setValueAtTime(0.28, now);
-    overtoneGain.gain.exponentialRampToValueAtTime(0.0001, now + Math.min(0.06, duration * 0.35));
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
 
-    osc1.connect(filter);
-    osc2.connect(overtoneGain);
-    overtoneGain.connect(filter);
-    filter.connect(masterGain);
-    masterGain.connect(ctx.destination);
-
-    osc1.start(now);
-    osc2.start(now);
-    osc1.stop(now + duration + 0.02);
-    osc2.stop(now + duration + 0.02);
+    osc.start(now);
+    osc.stop(now + duration + 0.008);
   }
 
   playPickup(): void {
-    this.playMarimbaNote(392.0, 0, 0.09, 0.11, 2.5, 1600);
+    this.playTone(392.0, 0, 0.045, 0.14, 'triangle', 493.88);
   }
 
   playPlace(): void {
-    this.playMarimbaNote(196.0, 0, 0.08, 0.16, 2.0, 950);
-    this.playMarimbaNote(293.66, 0.015, 0.07, 0.06, 2.2, 1200);
+    // Punchy low wood-thud drop
+    this.playTone(230.0, 0, 0.055, 0.22, 'sine', 118.0);
   }
 
   playHold(): void {
-    this.playMarimbaNote(329.63, 0, 0.12, 0.12, 2.5, 1500);
-    this.playMarimbaNote(440.0, 0.055, 0.14, 0.1, 2.5, 1700);
+    this.playTone(329.63, 0, 0.065, 0.14, 'sine');
+    this.playTone(440.0, 0.04, 0.085, 0.12, 'triangle');
   }
 
   playInvalid(): void {
-    this.playMarimbaNote(185.0, 0, 0.12, 0.11, 1.5, 650);
-    this.playMarimbaNote(155.56, 0.06, 0.14, 0.09, 1.5, 550);
+    this.playTone(180.0, 0, 0.075, 0.14, 'triangle', 142.0);
+    this.playTone(145.0, 0.05, 0.09, 0.12, 'triangle', 120.0);
   }
 
   playClear(linesCleared: number, combo: number): void {
@@ -124,41 +143,39 @@ export class SoundEngine {
     const noteCount = Math.min(4, Math.max(2, linesCleared + 1));
     for (let i = 0; i < noteCount; i++) {
       const hz = PENTATONIC_HZ[Math.min(PENTATONIC_HZ.length - 1, baseIdx + i)];
-      this.playMarimbaNote(hz, i * 0.052, 0.34, 0.14, 3.0, 2200);
+      this.playTone(hz, i * 0.042, 0.18, 0.16, 'sine');
     }
     if (linesCleared >= 3) {
       const topHz = PENTATONIC_HZ[Math.min(PENTATONIC_HZ.length - 1, baseIdx + 3)] * 1.25;
-      this.playMarimbaNote(topHz, noteCount * 0.052, 0.45, 0.1, 2.5, 2800);
+      this.playTone(topHz, noteCount * 0.042, 0.22, 0.13, 'triangle');
     }
   }
 
   playPowerReady(): void {
-    this.playMarimbaNote(523.25, 0, 0.22, 0.11, 2.0, 2600);
-    this.playMarimbaNote(659.25, 0.07, 0.24, 0.11, 2.0, 2600);
-    this.playMarimbaNote(783.99, 0.14, 0.36, 0.13, 2.0, 3000);
+    this.playTone(523.25, 0, 0.12, 0.13, 'sine');
+    this.playTone(659.25, 0.05, 0.13, 0.13, 'sine');
+    this.playTone(783.99, 0.1, 0.2, 0.15, 'triangle');
   }
 
   playRotate(): void {
-    this.playMarimbaNote(440.0, 0, 0.1, 0.12, 2.5, 2100);
-    this.playMarimbaNote(587.33, 0.045, 0.15, 0.12, 2.5, 2300);
+    this.playTone(440.0, 0, 0.06, 0.14, 'triangle', 587.33);
   }
 
   playPulse(): void {
-    this.playMarimbaNote(130.81, 0, 0.32, 0.2, 2.0, 1100);
-    this.playMarimbaNote(261.63, 0.02, 0.26, 0.13, 3.0, 1900);
-    this.playMarimbaNote(523.25, 0.05, 0.28, 0.1, 2.0, 2500);
+    this.playTone(190.0, 0, 0.19, 0.24, 'sine', 68.0);
+    this.playTone(523.25, 0.025, 0.16, 0.12, 'triangle', 783.99);
   }
 
   playZenRelief(): void {
-    this.playMarimbaNote(261.63, 0, 0.55, 0.11, 2.0, 1500);
-    this.playMarimbaNote(329.63, 0.09, 0.55, 0.11, 2.0, 1600);
-    this.playMarimbaNote(392.0, 0.18, 0.65, 0.12, 2.0, 1800);
-    this.playMarimbaNote(523.25, 0.28, 0.75, 0.1, 2.0, 2000);
+    this.playTone(261.63, 0, 0.22, 0.12, 'sine');
+    this.playTone(329.63, 0.065, 0.22, 0.12, 'sine');
+    this.playTone(392.0, 0.13, 0.24, 0.13, 'sine');
+    this.playTone(523.25, 0.2, 0.3, 0.12, 'triangle');
   }
 
   playGameOver(): void {
-    this.playMarimbaNote(329.63, 0, 0.28, 0.13, 2.0, 1200);
-    this.playMarimbaNote(261.63, 0.14, 0.32, 0.12, 2.0, 1000);
-    this.playMarimbaNote(196.0, 0.28, 0.45, 0.12, 1.5, 800);
+    this.playTone(329.63, 0, 0.16, 0.14, 'sine', 293.66);
+    this.playTone(261.63, 0.1, 0.18, 0.13, 'sine', 220.0);
+    this.playTone(196.0, 0.2, 0.26, 0.14, 'triangle', 155.56);
   }
 }
