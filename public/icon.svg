@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1a212e"/>
+      <stop offset="100%" stop-color="#0f131a"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38d9f5"/>
+      <stop offset="100%" stop-color="#06a5c7"/>
+    </linearGradient>
+    <linearGradient id="emerald" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34e0a1"/>
+      <stop offset="100%" stop-color="#0ca672"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#e08606"/>
+    </linearGradient>
+    <linearGradient id="coral" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fb7185"/>
+      <stop offset="100%" stop-color="#e13756"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="18" y="18" width="476" height="476" rx="96" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="4"/>
+  <!-- Top Left: Cyan -->
+  <rect x="92" y="92" width="152" height="152" rx="30" fill="url(#cyan)"/>
+  <rect x="110" y="106" width="116" height="36" rx="16" fill="rgba(255,255,255,0.28)"/>
+  <!-- Top Right: Emerald -->
+  <rect x="268" y="92" width="152" height="152" rx="30" fill="url(#emerald)"/>
+  <rect x="286" y="106" width="116" height="36" rx="16" fill="rgba(255,255,255,0.28)"/>
+  <!-- Bottom Left: Amber -->
+  <rect x="92" y="268" width="152" height="152" rx="30" fill="url(#amber)"/>
+  <rect x="110" y="282" width="116" height="36" rx="16" fill="rgba(255,255,255,0.28)"/>
+  <!-- Bottom Right: Coral -->
+  <rect x="268" y="268" width="152" height="152" rx="30" fill="url(#coral)"/>
+  <rect x="286" y="282" width="116" height="36" rx="16" fill="rgba(255,255,255,0.28)"/>
+  <!-- Subtle center diamond prism facet -->
+  <polygon points="256,222 290,256 256,290 222,256" fill="#121720"/>
+  <polygon points="256,232 280,256 256,280 232,256" fill="#f8fafc" opacity="0.92"/>
+</svg>

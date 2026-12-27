@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="neon">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>PRISMA — Puzzle Tático 8x8</title>
+    <meta
+      name="description"
+      content="PRISMA é um puzzle tático 8x8 mobile-first, responsivo, offline e sem anúncios, com Smart RNG, slot de reserva, poderes e 4 temas."
+    />
+    <meta name="theme-color" content="#0f1319" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="PRISMA" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar">
+        <div class="brand">
+          <img src="./icon.svg" alt="" class="brand-icon" width="26" height="26" aria-hidden="true" />
+          <h1 class="brand-title">PRISMA</h1>
+        </div>
+
+        <nav class="top-actions" aria-label="Controles principais">
+          <button id="btn-mode" type="button" class="pill-btn" aria-label="Alternar modo de jogo">
+            Clássico
+          </button>
+          <button id="btn-theme" type="button" class="pill-btn" aria-label="Alternar tema visual">
+            Neon
+          </button>
+          <button
+            id="btn-sound"
+            type="button"
+            class="icon-btn"
+            aria-label="Ativar ou silenciar som"
+            aria-pressed="true"
+            title="Som"
+          >
+            <svg id="icon-sound-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+            </svg>
+            <svg id="icon-sound-off" class="hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <line x1="23" y1="9" x2="17" y2="15"></line>
+              <line x1="17" y1="9" x2="23" y2="15"></line>
+            </svg>
+          </button>
+          <button
+            id="btn-restart"
+            type="button"
+            class="icon-btn"
+            aria-label="Reiniciar partida"
+            title="Reiniciar"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+              <polyline points="3 3 3 8 8 8"></polyline>
+            </svg>
+          </button>
+        </nav>
+      </header>
+
+      <section class="hud-strip" aria-label="Placar e energia">
+        <div class="score-row">
+          <div class="score-group">
+            <span class="score-label">Pontos</span>
+            <strong id="score-value" class="score-number">0</strong>
+          </div>
+          <div id="combo-badge" class="combo-badge hidden" aria-live="polite">
+            x2
+          </div>
+          <div class="score-group score-right">
+            <span class="score-label">Recorde</span>
+            <strong id="best-value" class="score-number score-best">0</strong>
+          </div>
+        </div>
+
+        <div class="energy-bar-row">
+          <div
+            class="energy-track"
+            role="progressbar"
+            aria-label="Energia dos poderes"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+            id="energy-track"
+          >
+            <div id="energy-fill" class="energy-fill" style="width: 0%"></div>
+            <span id="energy-label" class="energy-label">0%</span>
+          </div>
+
+          <div class="power-buttons">
+            <button
+              id="btn-power-rotate"
+              type="button"
+              class="power-btn"
+              disabled
+              aria-pressed="false"
+              title="Girar peça em 90°"
+            >
+              <span class="power-glyph" aria-hidden="true">↻</span>
+              <span>Girar</span>
+            </button>
+            <button
+              id="btn-power-pulse"
+              type="button"
+              class="power-btn"
+              disabled
+              aria-pressed="false"
+              title="Limpar área 3x3 no tabuleiro"
+            >
+              <span class="power-glyph" aria-hidden="true">✦</span>
+              <span>Pulso 3x3</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite">
+          <span id="status-banner-text"></span>
+          <button id="btn-cancel-power" type="button" class="banner-cancel hidden">Cancelar</button>
+        </div>
+      </section>
+
+      <main class="stage-wrap">
+        <canvas id="game-canvas" aria-label="Tabuleiro 8x8 e bandeja de peças do PRISMA"></canvas>
+      </main>
+    </div>
+
+    <!-- Game Over Modal (Classic mode) -->
+    <div id="modal-gameover" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gameover-title">
+      <div class="modal-card">
+        <h2 id="gameover-title" class="modal-title">Fim de jogo</h2>
+        <p id="gameover-subtitle" class="modal-subtitle">Sem encaixes disponíveis nesta rodada.</p>
+        <div class="modal-stats">
+          <div class="stat-box">
+            <span class="stat-label">Pontos</span>
+            <strong id="go-score" class="stat-val">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Recorde</span>
+            <strong id="go-best" class="stat-val">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Linhas</span>
+            <strong id="go-lines" class="stat-val">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Combo Máx.</span>
+            <strong id="go-max-combo" class="stat-val">x0</strong>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-go-zen" type="button" class="btn-secondary">Modo Zen</button>
+          <button id="btn-go-retry" type="button" class="btn-primary">Jogar de novo</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Restart confirmation modal -->
+    <div id="modal-restart" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="restart-title">
+      <div class="modal-card modal-compact">
+        <h2 id="restart-title" class="modal-title">Reiniciar partida?</h2>
+        <p class="modal-subtitle">O progresso atual deste modo será apagado.</p>
+        <div class="modal-actions">
+          <button id="btn-restart-cancel" type="button" class="btn-secondary">Voltar</button>
+          <button id="btn-restart-confirm" type="button" class="btn-danger">Reiniciar</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
