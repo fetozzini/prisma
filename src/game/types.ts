@@ -12,15 +12,16 @@ export interface Piece {
   cols: number;
   color: ColorId;
   symmetric?: boolean;
+  gemCell?: CellOffset;
 }
 
-export type GameMode = 'classic' | 'zen';
+export type GameMode = 'classic' | 'zen' | 'daily';
 
-export type ThemeId = 'neon' | 'light' | 'wood' | 'pastel';
+export type ThemeId = 'neon' | 'light' | 'wood' | 'pastel' | 'obsidian' | 'arctic';
 
 export type PowerType = 'rotate' | 'pulse';
 
-export type GameStatus = 'playing' | 'gameover';
+export type GameStatus = 'playing' | 'gameover' | 'victory';
 
 export type PieceSource =
   | { kind: 'tray'; index: number }
@@ -30,20 +31,37 @@ export interface ClearedCell {
   row: number;
   col: number;
   color: ColorId;
+  hasGem?: boolean;
+}
+
+export interface DailyObjective {
+  kind: 'lines' | 'gems';
+  target: number;
+  current: number;
+  label: string;
 }
 
 export interface GameState {
   board: (ColorId | null)[][];
+  gems: boolean[][];
   tray: (Piece | null)[];
   hold: Piece | null;
   holdUsedThisRound: boolean;
   score: number;
   combo: number;
+  comboMovesLeft: number;
   maxCombo: number;
   linesClearedTotal: number;
+  gemsCollectedTotal: number;
+  roundCount: number;
+  nextGemRound: number;
   energy: number;
+  secondChanceUsed: boolean;
   mode: GameMode;
   status: GameStatus;
+  dailyDate?: string;
+  dailyObjective?: DailyObjective;
+  dailySeedState?: number;
 }
 
 export interface PlacementPreview {
@@ -61,6 +79,8 @@ export interface PlaceResult {
   clearedCells: ClearedCell[];
   zenReliefCells: ClearedCell[];
   zenReliefTriggered: boolean;
+  gemsCleared: number;
+  dailyJustCompleted: boolean;
   pointsEarned: number;
   allClear: boolean;
   roundRefilled: boolean;
@@ -96,5 +116,12 @@ export interface PulsePowerResult {
   zenReliefTriggered: boolean;
   pointsEarned: number;
   reason?: 'not_ready' | 'invalid_target' | 'gameover';
+  callouts: string[];
+}
+
+export interface SecondChanceResult {
+  state: GameState;
+  activated: boolean;
+  clearedCells: ClearedCell[];
   callouts: string[];
 }

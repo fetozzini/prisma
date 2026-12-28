@@ -58,7 +58,7 @@ body {
   gap: 4px;
 }
 
-/* Compact 2-row Header (~64-68px total = ~9-10% viewport height) */
+/* Compact Header (~61px classic/zen, ~82px daily) */
 .hud-header {
   display: flex;
   flex-direction: column;
@@ -72,48 +72,48 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   min-height: 28px;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
 }
 
 .brand-icon {
-  width: 22px;
-  height: 22px;
+  width: 21px;
+  height: 21px;
   border-radius: 6px;
   flex-shrink: 0;
 }
 
 .brand-title {
   margin: 0;
-  font-size: 0.98rem;
+  font-size: 0.94rem;
   font-weight: 800;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.1em;
   line-height: 1;
 }
 
 .combo-badge {
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 999px;
   background: var(--accent);
   color: var(--accent-text);
-  font-size: 0.66rem;
+  font-size: 0.64rem;
   font-weight: 800;
   letter-spacing: 0.04em;
-  line-height: 1.25;
+  line-height: 1.2;
   white-space: nowrap;
 }
 
 .top-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
@@ -128,7 +128,7 @@ body {
   background: var(--surface);
   color: var(--text);
   font-family: inherit;
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   font-weight: 600;
   letter-spacing: 0.01em;
   cursor: pointer;
@@ -136,13 +136,14 @@ body {
 }
 
 .pill-btn {
-  padding: 0 9px;
+  padding: 0 8px;
   white-space: nowrap;
 }
 
 .icon-btn {
   width: 28px;
   padding: 0;
+  flex-shrink: 0;
 }
 
 .pill-btn:active,
@@ -150,38 +151,38 @@ body {
   transform: scale(0.94);
 }
 
-/* Unified HUD Row: Score/Best + Energy Bar + Power Buttons */
+/* Unified HUD Row */
 .hud-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-height: 28px;
+  gap: 6px;
+  min-height: 26px;
 }
 
 .score-cluster {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
   flex-shrink: 0;
 }
 
 .score-pair {
   display: flex;
   align-items: baseline;
-  gap: 4px;
+  gap: 3px;
 }
 
 .score-label {
-  font-size: 0.62rem;
+  font-size: 0.6rem;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.05em;
   color: var(--text-muted);
 }
 
 .score-number {
-  font-size: 1.08rem;
+  font-size: 1.04rem;
   font-weight: 800;
   line-height: 1;
   letter-spacing: -0.02em;
@@ -189,14 +190,39 @@ body {
 }
 
 .score-best {
-  font-size: 0.94rem;
+  font-size: 0.9rem;
   color: var(--text-muted);
+}
+
+/* 3-pip combo streak grace indicator */
+.streak-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--surface-border);
+}
+
+.streak-pips .pip {
+  width: 7px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-border);
+  opacity: 0.45;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.streak-pips .pip.active {
+  background: var(--accent);
+  opacity: 1;
 }
 
 .energy-cluster {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex: 1;
   min-width: 0;
   justify-content: flex-end;
@@ -205,8 +231,8 @@ body {
 .energy-track {
   position: relative;
   flex: 1;
-  max-width: 140px;
-  min-width: 56px;
+  max-width: 128px;
+  min-width: 48px;
   height: 22px;
   border-radius: 999px;
   background: var(--surface);
@@ -231,7 +257,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 0.62rem;
+  font-size: 0.6rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   color: var(--text);
@@ -242,15 +268,15 @@ body {
 .power-btn {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   height: 24px;
-  padding: 0 8px;
+  padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--surface-border);
   background: var(--surface);
   color: var(--text-muted);
   font-family: inherit;
-  font-size: 0.68rem;
+  font-size: 0.66rem;
   font-weight: 700;
   white-space: nowrap;
   cursor: pointer;
@@ -281,11 +307,43 @@ body {
 }
 
 .power-glyph {
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   line-height: 1;
 }
 
-/* Slim floating banner (no backdrop-filter, non-blocking for transient messages) */
+/* Daily Challenge Objective Bar */
+.daily-goal-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--surface-border);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.daily-goal-bar.completed {
+  border-color: var(--accent);
+}
+
+.daily-goal-label {
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.daily-goal-progress {
+  color: var(--accent);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Slim floating banner */
 .status-banner {
   position: absolute;
   left: 50%;
@@ -323,6 +381,24 @@ body {
   cursor: pointer;
 }
 
+/* Merit theme unlock toast */
+.unlock-toast {
+  position: fixed;
+  left: 50%;
+  bottom: max(18px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 25;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1.5px solid var(--accent);
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 700;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 /* Main Canvas stage */
 .stage-wrap {
   flex: 1;
@@ -352,17 +428,19 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
-  background: rgba(6, 9, 14, 0.84);
+  padding: 16px;
+  background: rgba(6, 9, 14, 0.85);
 }
 
 .modal-card {
   width: 100%;
-  max-width: 340px;
+  max-width: 350px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
   background: var(--surface);
   border: 1px solid var(--surface-border);
   border-radius: 18px;
-  padding: 22px 20px 18px;
+  padding: 20px 18px 16px;
   text-align: center;
 }
 
@@ -370,49 +448,170 @@ body {
   max-width: 300px;
 }
 
+.modal-stats-card {
+  max-width: 360px;
+  text-align: left;
+}
+
+.modal-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
 .modal-title {
   margin: 0;
-  font-size: 1.38rem;
+  font-size: 1.32rem;
   font-weight: 800;
   letter-spacing: -0.02em;
 }
 
 .modal-subtitle {
-  margin: 8px 0 16px;
-  font-size: 0.86rem;
+  margin: 8px 0 14px;
+  font-size: 0.85rem;
   color: var(--text-muted);
   line-height: 1.4;
+}
+
+.victory-seal {
+  width: 48px;
+  height: 48px;
+  margin: 0 auto 10px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 1.6rem;
+  font-weight: 800;
 }
 
 .modal-stats {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 8px;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
 }
 
 .stat-box {
   background: var(--board-bg);
   border: 1px solid var(--surface-border);
   border-radius: 12px;
-  padding: 10px 8px;
+  padding: 9px 8px;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  text-align: center;
+}
+
+.stat-box-wide {
+  grid-column: span 2;
 }
 
 .stat-label {
-  font-size: 0.66rem;
+  font-size: 0.62rem;
   font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.stat-val {
+  font-size: 1.15rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Themes list inside Stats modal */
+.themes-section {
+  border-top: 1px solid var(--surface-border);
+  padding-top: 12px;
+}
+
+.themes-heading {
+  margin: 0 0 8px;
+  font-size: 0.72rem;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--text-muted);
 }
 
-.stat-val {
-  font-size: 1.2rem;
+.themes-list {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 7px;
+}
+
+.theme-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 8px 9px;
+  border-radius: 11px;
+  border: 1px solid var(--surface-border);
+  background: var(--board-bg);
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.theme-chip.active {
+  border-color: var(--accent);
+}
+
+.theme-chip.locked {
+  opacity: 0.62;
+  cursor: default;
+}
+
+.theme-chip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 4px;
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.theme-swatches {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.theme-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.theme-chip-rule {
+  font-size: 0.61rem;
+  color: var(--text-muted);
+  line-height: 1.25;
+}
+
+.btn-survive {
+  width: 100%;
+  height: 44px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-family: inherit;
+  font-size: 0.88rem;
   font-weight: 800;
-  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.btn-survive:active {
+  transform: scale(0.97);
 }
 
 .modal-actions {
@@ -424,11 +623,11 @@ body {
 .btn-secondary,
 .btn-danger {
   flex: 1;
-  height: 42px;
+  height: 40px;
   border-radius: 10px;
   border: 1px solid transparent;
   font-family: inherit;
-  font-size: 0.88rem;
+  font-size: 0.86rem;
   font-weight: 700;
   cursor: pointer;
 }
@@ -455,23 +654,30 @@ body {
   transform: scale(0.96);
 }
 
-@media (max-width: 360px) {
+@media (max-width: 365px) {
   .brand-title {
-    font-size: 0.88rem;
-    letter-spacing: 0.09em;
+    font-size: 0.82rem;
+    letter-spacing: 0.08em;
   }
   .pill-btn {
-    padding: 0 7px;
-    font-size: 0.68rem;
-  }
-  .score-number {
-    font-size: 0.98rem;
-  }
-  .score-best {
-    font-size: 0.86rem;
-  }
-  .power-btn {
     padding: 0 6px;
     font-size: 0.64rem;
+  }
+  .icon-btn {
+    width: 26px;
+    height: 26px;
+  }
+  .pill-btn {
+    height: 26px;
+  }
+  .score-number {
+    font-size: 0.94rem;
+  }
+  .score-best {
+    font-size: 0.82rem;
+  }
+  .power-btn {
+    padding: 0 5px;
+    font-size: 0.62rem;
   }
 }

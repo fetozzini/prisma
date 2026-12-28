@@ -12,6 +12,7 @@ export interface ThemePalette {
   label: string;
   shortLabel: string;
   bg: string;
+  comboTint: string;
   bgAlt: string;
   surface: string;
   surfaceBorder: string;
@@ -37,7 +38,21 @@ export interface ThemePalette {
   blocks: Record<ColorId, BlockStyle>;
 }
 
-export const THEME_ORDER: readonly ThemeId[] = ['neon', 'light', 'wood', 'pastel'];
+export const INITIAL_UNLOCKED_THEMES: readonly ThemeId[] = ['neon', 'light', 'wood', 'pastel'];
+export const ALL_THEMES_ORDER: readonly ThemeId[] = [
+  'neon',
+  'light',
+  'wood',
+  'pastel',
+  'obsidian',
+  'arctic',
+];
+export const THEME_ORDER = ALL_THEMES_ORDER;
+
+export const THEME_UNLOCK_RULES: Partial<Record<ThemeId, string>> = {
+  obsidian: '2.500 pontos ou Combo x5',
+  arctic: '1 Desafio Diário ou 1 Tabuleiro Limpo',
+};
 
 export const THEMES: Record<ThemeId, ThemePalette> = {
   neon: {
@@ -45,6 +60,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
     label: 'Neon Dark',
     shortLabel: 'Neon',
     bg: '#0f1319',
+    comboTint: '#112a34',
     bgAlt: '#141a22',
     surface: '#19202b',
     surfaceBorder: 'rgba(255, 255, 255, 0.08)',
@@ -81,6 +97,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
     label: 'Minimal Light',
     shortLabel: 'Claro',
     bg: '#f4f6f9',
+    comboTint: '#dbeafe',
     bgAlt: '#e9eef4',
     surface: '#ffffff',
     surfaceBorder: 'rgba(15, 23, 42, 0.09)',
@@ -117,6 +134,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
     label: 'Madeira',
     shortLabel: 'Madeira',
     bg: '#2a1d15',
+    comboTint: '#4d2b16',
     bgAlt: '#322319',
     surface: '#3a271b',
     surfaceBorder: 'rgba(245, 212, 165, 0.14)',
@@ -153,6 +171,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
     label: 'Pastel',
     shortLabel: 'Pastel',
     bg: '#f3eee8',
+    comboTint: '#fce7d2',
     bgAlt: '#ebe4dc',
     surface: '#faf7f3',
     surfaceBorder: 'rgba(92, 77, 65, 0.1)',
@@ -184,7 +203,99 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       5: { base: '#db9583', highlight: '#ebb8ab', shade: '#b36e5c', glow: 'rgba(219, 149, 131, 0.3)' },
     },
   },
+  // Merit Unlockable 1: 2.500 points or Combo x5
+  obsidian: {
+    id: 'obsidian',
+    label: 'Obsidiana & Ouro',
+    shortLabel: 'Ouro',
+    bg: '#0b0d11',
+    comboTint: '#2b2009',
+    bgAlt: '#11141b',
+    surface: '#161a23',
+    surfaceBorder: 'rgba(234, 179, 8, 0.2)',
+    boardBg: '#12151c',
+    boardBorder: 'rgba(234, 179, 8, 0.24)',
+    cellEmpty: '#1a1f29',
+    cellEmptyBorder: 'rgba(255, 255, 255, 0.04)',
+    text: '#faf3e0',
+    textMuted: '#a89f87',
+    accent: '#eab308',
+    accentGlow: 'rgba(234, 179, 8, 0.35)',
+    accentText: '#1a1303',
+    danger: '#e11d48',
+    clearHighlight: '#facc15',
+    pulseHighlight: '#f97316',
+    holdBg: '#11141b',
+    holdBorder: 'rgba(234, 179, 8, 0.36)',
+    dockBg: '#11141c',
+    dockBorder: 'rgba(234, 179, 8, 0.16)',
+    shadowColor: 'rgba(0, 0, 0, 0.55)',
+    isDark: true,
+    woodGrain: false,
+    blocks: {
+      0: { base: '#eab308', highlight: '#fef08a', shade: '#a16207', glow: 'rgba(234, 179, 8, 0.45)' },
+      1: { base: '#c28340', highlight: '#e7b97d', shade: '#854d1b', glow: 'rgba(194, 131, 64, 0.42)' },
+      2: { base: '#e5d3a8', highlight: '#fff7e0', shade: '#a69369', glow: 'rgba(229, 211, 168, 0.4)' },
+      3: { base: '#be123c', highlight: '#fb7185', shade: '#881337', glow: 'rgba(190, 18, 60, 0.42)' },
+      4: { base: '#059669', highlight: '#6ee7b7', shade: '#065f46', glow: 'rgba(5, 150, 105, 0.42)' },
+      5: { base: '#64748b', highlight: '#cbd5e1', shade: '#334155', glow: 'rgba(100, 116, 139, 0.4)' },
+    },
+  },
+  // Merit Unlockable 2: 1 Daily Challenge or 1 All-Clear
+  arctic: {
+    id: 'arctic',
+    label: 'Cristal Ártico',
+    shortLabel: 'Ártico',
+    bg: '#eaf4fa',
+    comboTint: '#c3e5f8',
+    bgAlt: '#dfeef7',
+    surface: '#f5fbff',
+    surfaceBorder: 'rgba(2, 132, 199, 0.16)',
+    boardBg: '#d5e8f4',
+    boardBorder: 'rgba(2, 132, 199, 0.2)',
+    cellEmpty: '#c1dbed',
+    cellEmptyBorder: 'rgba(255, 255, 255, 0.65)',
+    text: '#0c253a',
+    textMuted: '#4e6f88',
+    accent: '#0284c7',
+    accentGlow: 'rgba(2, 132, 199, 0.26)',
+    accentText: '#ffffff',
+    danger: '#e11d48',
+    clearHighlight: '#0ea5e9',
+    pulseHighlight: '#0891b2',
+    holdBg: '#e2f0f9',
+    holdBorder: 'rgba(2, 132, 199, 0.34)',
+    dockBg: '#deedf6',
+    dockBorder: 'rgba(2, 132, 199, 0.15)',
+    shadowColor: 'rgba(12, 37, 58, 0.14)',
+    isDark: false,
+    woodGrain: false,
+    blocks: {
+      0: { base: '#06b6d4', highlight: '#a5f3fc', shade: '#0e7490', glow: 'rgba(6, 182, 212, 0.3)' },
+      1: { base: '#0284c7', highlight: '#7dd3fc', shade: '#075985', glow: 'rgba(2, 132, 199, 0.3)' },
+      2: { base: '#0d9488', highlight: '#99f6e4', shade: '#115e59', glow: 'rgba(13, 148, 136, 0.3)' },
+      3: { base: '#38bdf8', highlight: '#e0f2fe', shade: '#0369a1', glow: 'rgba(56, 189, 248, 0.3)' },
+      4: { base: '#10b981', highlight: '#a7f3d0', shade: '#047857', glow: 'rgba(16, 185, 129, 0.3)' },
+      5: { base: '#475569', highlight: '#94a3b8', shade: '#1e293b', glow: 'rgba(71, 85, 105, 0.3)' },
+    },
+  },
 };
+
+export type RgbTuple = readonly [r: number, g: number, b: number];
+
+export function parseHexRgb(hex: string): RgbTuple {
+  const clean = hex.replace('#', '');
+  const num = Number.parseInt(clean, 16);
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+export function lerpRgbCss(a: RgbTuple, b: RgbTuple, t: number): string {
+  const k = t < 0 ? 0 : t > 1 ? 1 : t;
+  const r = Math.round(a[0] + (b[0] - a[0]) * k);
+  const g = Math.round(a[1] + (b[1] - a[1]) * k);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * k);
+  return `rgb(${r},${g},${bl})`;
+}
 
 export function applyTheme(themeId: ThemeId): ThemePalette {
   const theme = THEMES[themeId];
@@ -210,7 +321,12 @@ export function applyTheme(themeId: ThemeId): ThemePalette {
   return theme;
 }
 
-export function getNextThemeId(current: ThemeId): ThemeId {
-  const idx = THEME_ORDER.indexOf(current);
-  return THEME_ORDER[(idx + 1) % THEME_ORDER.length];
+export function getNextThemeId(
+  current: ThemeId,
+  unlocked: readonly ThemeId[] = INITIAL_UNLOCKED_THEMES,
+): ThemeId {
+  const list = ALL_THEMES_ORDER.filter((id) => unlocked.includes(id));
+  if (list.length === 0) return 'neon';
+  const idx = list.indexOf(current);
+  return list[(idx + 1) % list.length];
 }

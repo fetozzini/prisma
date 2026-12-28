@@ -1,3 +1,4 @@
+import { createDailyChallengeState, createStatefulRng, getTodayDateKey } from './daily';
 import {
   boardHasEmptyCell,
   canPlacePiece,
@@ -9,6 +10,7 @@ import {
   GRID_SIZE,
   type ClearedCell,
   type ColorId,
+  type DailyObjective,
   type GameMode,
   type GameState,
   type HoldResult,
@@ -17,6 +19,7 @@ import {
   type PlaceResult,
   type PulsePowerResult,
   type RotatePowerResult,
+  type SecondChanceResult,
 } from './types';
 
 export function createEmptyBoard(): (ColorId | null)[][] {
@@ -25,8 +28,18 @@ export function createEmptyBoard(): (ColorId | null)[][] {
   );
 }
 
+export function createEmptyGems(): boolean[][] {
+  return Array.from({ length: GRID_SIZE }, () =>
+    Array.from({ length: GRID_SIZE }, () => false),
+  );
+}
+
 export function cloneBoard(board: (ColorId | null)[][]): (ColorId | null)[][] {
   return board.map((row) => row.slice());
+}
+
+export function cloneGems(gems: boolean[][]): boolean[][] {
+  return gems.map((row) => row.slice());
 }
 
 export function isBoardEmpty(board: (ColorId | null)[][]): boolean {
@@ -42,17 +55,26 @@ export function createInitialGameState(
   mode: GameMode = 'classic',
   rng: () => number = Math.random,
 ): GameState {
+  if (mode === 'daily') {
+    return createDailyChallengeState(getTodayDateKey());
+  }
   const board = createEmptyBoard();
   return {
     board,
-    tray: generateFairTray(board, rng),
+    gems: createEmptyGems(),
+    tray: generateFairTray(board, rng, false),
     hold: null,
     holdUsedThisRound: false,
     score: 0,
     combo: 0,
+    comboMovesLeft: 0,
     maxCombo: 0,
     linesClearedTotal: 0,
+    gemsCollectedTotal: 0,
+    roundCount: 0,
+    nextGemRound: 2,
     energy: 0,
+    secondChanceUsed: false,
     mode,
     status: 'playing',
   };
@@ -85,8 +107,7 @@ export function hasAnyValidMove(state: GameState): boolean {
 function getMultiClearLabel(linesCleared: number): string | null {
   if (linesCleared === 2) return 'DUPLO!';
   if (linesCleared === 3) return 'TRIPLO!';
-  if (linesCleared === 4) return 'QUÁDRUPLO!';
-  if (linesCleared >= 5) return 'PRISMA!';
+  if (linesCleared >= 4) return 'INSANO!';
   return null;
 }
 
@@ -98,11 +119,40 @@ function computeLineBonus(linesCleared: number): number {
   return linesCleared * 45;
 }
 
+function createDealRng(
+  state: GameState,
+  fallbackRng: () => number,
+): { rng: () => number; readSeedState: () => number | undefined } {
+  if (state.mode === 'daily' && typeof state.dailySeedState === 'number') {
+    const stateful = createStatefulRng(state.dailySeedState);
+    return {
+      rng: stateful.next,
+      readSeedState: stateful.getState,
+    };
+  }
+  return {
+    rng: fallbackRng,
+    readSeedState: () => state.dailySeedState,
+  };
+}
+
+function scheduleNextGemRound(
+  state: GameState,
+  roundCount: number,
+  rng: () => number,
+): number {
+  if (state.mode === 'daily' && state.dailyObjective?.kind === 'gems') {
+    return roundCount + (rng() < 0.7 ? 1 : 2);
+  }
+  return roundCount + (rng() < 0.5 ? 2 : 3);
+}
+
 function applyZenRelief(
   state: GameState,
   rng: () => number,
 ): { state: GameState; zenReliefCells: ClearedCell[]; triggered: boolean; callouts: string[] } {
   const board = cloneBoard(state.board);
+  const gems = cloneGems(state.gems);
   const clearedMap = new Map<string, ClearedCell>();
 
   const clearCell = (r: number, c: number) => {
@@ -110,13 +160,13 @@ function applyZenRelief(
     if (color !== null) {
       const key = `${r},${c}`;
       if (!clearedMap.has(key)) {
-        clearedMap.set(key, { row: r, col: c, color });
+        clearedMap.set(key, { row: r, col: c, color, hasGem: gems[r][c] });
       }
       board[r][c] = null;
+      gems[r][c] = false;
     }
   };
 
-  // Pick up to 3 occupied random rows/columns first
   type LineRef = { kind: 'row' | 'col'; index: number };
   const occupiedLines: LineRef[] = [];
   for (let r = 0; r < GRID_SIZE; r++) {
@@ -135,7 +185,6 @@ function applyZenRelief(
     if (hasBlock) occupiedLines.push({ kind: 'col', index: c });
   }
 
-  // Fisher-Yates shuffle
   for (let i = occupiedLines.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
     [occupiedLines[i], occupiedLines[j]] = [occupiedLines[j], occupiedLines[i]];
@@ -149,8 +198,14 @@ function applyZenRelief(
     }
   }
 
-  // Guarantee space even for large pieces (e.g., 3x3 or 1x5) if random 3 lines didn't open a fit
-  let candidate: GameState = { ...state, board, combo: 0, status: 'playing' };
+  let candidate: GameState = {
+    ...state,
+    board,
+    gems,
+    combo: 0,
+    comboMovesLeft: 0,
+    status: 'playing',
+  };
   if (!hasAnyValidMove(candidate)) {
     for (let r = 2; r <= 5; r++) {
       for (let c = 2; c <= 5; c++) {
@@ -159,17 +214,30 @@ function applyZenRelief(
     }
     for (let c = 0; c < GRID_SIZE; c++) clearCell(3, c);
     for (let r = 0; r < GRID_SIZE; r++) clearCell(r, 3);
-    candidate = { ...state, board, combo: 0, status: 'playing' };
+    candidate = {
+      ...state,
+      board,
+      gems,
+      combo: 0,
+      comboMovesLeft: 0,
+      status: 'playing',
+    };
   }
 
-  // Absolute fallback if somehow still blocked (e.g., board empty? impossible, or custom test state)
   if (!hasAnyValidMove(candidate)) {
     for (let r = 0; r < GRID_SIZE; r++) {
       for (let c = 0; c < GRID_SIZE; c++) {
         clearCell(r, c);
       }
     }
-    candidate = { ...state, board, combo: 0, status: 'playing' };
+    candidate = {
+      ...state,
+      board,
+      gems,
+      combo: 0,
+      comboMovesLeft: 0,
+      status: 'playing',
+    };
   }
 
   return {
@@ -184,6 +252,15 @@ function resolvePostActionState(
   state: GameState,
   rng: () => number,
 ): { state: GameState; zenReliefCells: ClearedCell[]; zenReliefTriggered: boolean; callouts: string[] } {
+  if (state.status === 'victory') {
+    return {
+      state,
+      zenReliefCells: [],
+      zenReliefTriggered: false,
+      callouts: [],
+    };
+  }
+
   if (hasAnyValidMove(state)) {
     return {
       state: { ...state, status: 'playing' },
@@ -193,7 +270,7 @@ function resolvePostActionState(
     };
   }
 
-  if (state.mode === 'classic') {
+  if (state.mode === 'classic' || state.mode === 'daily') {
     return {
       state: { ...state, status: 'gameover' },
       zenReliefCells: [],
@@ -208,6 +285,69 @@ function resolvePostActionState(
     zenReliefCells: relief.zenReliefCells,
     zenReliefTriggered: relief.triggered,
     callouts: relief.callouts,
+  };
+}
+
+export function canUseSecondChance(state: GameState): boolean {
+  return (
+    state.mode === 'classic' &&
+    state.status === 'gameover' &&
+    state.energy >= 100 &&
+    !state.secondChanceUsed
+  );
+}
+
+export function useSecondChance(
+  state: GameState,
+  rng: () => number = Math.random,
+): SecondChanceResult {
+  if (!canUseSecondChance(state)) {
+    return {
+      state,
+      activated: false,
+      clearedCells: [],
+      callouts: [],
+    };
+  }
+
+  const board = cloneBoard(state.board);
+  const gems = cloneGems(state.gems);
+  const clearedCells: ClearedCell[] = [];
+
+  for (let r = 2; r <= 5; r++) {
+    for (let c = 2; c <= 5; c++) {
+      const color = board[r][c];
+      if (color !== null) {
+        clearedCells.push({ row: r, col: c, color, hasGem: gems[r][c] });
+        board[r][c] = null;
+        gems[r][c] = false;
+      }
+    }
+  }
+
+  let candidate: GameState = {
+    ...state,
+    board,
+    gems,
+    energy: 0,
+    secondChanceUsed: true,
+    status: 'playing',
+  };
+
+  // Guarantee the revived player always has a valid move (e.g., if only a 1x5 remained)
+  if (!hasAnyValidMove(candidate)) {
+    candidate = {
+      ...candidate,
+      tray: generateFairTray(board, rng, false),
+      holdUsedThisRound: false,
+    };
+  }
+
+  return {
+    state: candidate,
+    activated: true,
+    clearedCells,
+    callouts: ['SEGUNDA CHANCE!'],
   };
 }
 
@@ -227,6 +367,8 @@ export function placePiece(
     clearedCells: [],
     zenReliefCells: [],
     zenReliefTriggered: false,
+    gemsCleared: 0,
+    dailyJustCompleted: false,
     pointsEarned: 0,
     allClear: false,
     roundRefilled: false,
@@ -244,12 +386,18 @@ export function placePiece(
   }
 
   const board = cloneBoard(state.board);
+  const gems = cloneGems(state.gems);
   const placedCells: ClearedCell[] = [];
+  const gemR = piece.gemCell ? piece.gemCell[0] : -1;
+  const gemC = piece.gemCell ? piece.gemCell[1] : -1;
+
   for (const [dr, dc] of piece.cells) {
     const r = baseRow + dr;
     const c = baseCol + dc;
+    const hasGem = dr === gemR && dc === gemC;
     board[r][c] = piece.color;
-    placedCells.push({ row: r, col: c, color: piece.color });
+    if (hasGem) gems[r][c] = true;
+    placedCells.push({ row: r, col: c, color: piece.color, hasGem });
   }
 
   const nextTray = state.tray.slice();
@@ -286,7 +434,7 @@ export function placePiece(
     for (let c = 0; c < GRID_SIZE; c++) {
       const color = board[r][c];
       if (color !== null) {
-        clearedMap.set(`${r},${c}`, { row: r, col: c, color });
+        clearedMap.set(`${r},${c}`, { row: r, col: c, color, hasGem: gems[r][c] });
       }
     }
   }
@@ -296,20 +444,24 @@ export function placePiece(
       if (color !== null) {
         const key = `${r},${c}`;
         if (!clearedMap.has(key)) {
-          clearedMap.set(key, { row: r, col: c, color });
+          clearedMap.set(key, { row: r, col: c, color, hasGem: gems[r][c] });
         }
       }
     }
   }
 
   const clearedCells = Array.from(clearedMap.values());
+  let gemsCleared = 0;
   for (const cell of clearedCells) {
+    if (cell.hasGem) gemsCleared++;
     board[cell.row][cell.col] = null;
+    gems[cell.row][cell.col] = false;
   }
 
   const linesCleared = clearedRows.length + clearedCols.length;
   let pointsEarned = piece.cells.length * 2;
-  let nextCombo = 0;
+  let nextCombo = state.combo;
+  let nextComboMovesLeft = state.comboMovesLeft;
   let nextMaxCombo = state.maxCombo;
   let nextEnergy = state.energy;
   let allClear = false;
@@ -317,6 +469,7 @@ export function placePiece(
 
   if (linesCleared > 0) {
     nextCombo = state.combo + 1;
+    nextComboMovesLeft = 3; // 3-move grace window (1 full round) to keep streak alive
     if (nextCombo > nextMaxCombo) nextMaxCombo = nextCombo;
 
     const multiBonus = computeLineBonus(linesCleared);
@@ -324,7 +477,7 @@ export function placePiece(
 
     allClear = isBoardEmpty(board);
     if (allClear) {
-      pointsEarned += 300;
+      pointsEarned += 500;
     }
 
     nextEnergy = Math.min(
@@ -332,20 +485,63 @@ export function placePiece(
       state.energy + linesCleared * 22 + (linesCleared > 1 ? (linesCleared - 1) * 6 : 0),
     );
 
+    if (gemsCleared > 0) {
+      pointsEarned += gemsCleared * 50;
+      nextEnergy = Math.min(100, nextEnergy + gemsCleared * 35);
+    }
+
     const multiLabel = getMultiClearLabel(linesCleared);
     if (multiLabel) callouts.push(multiLabel);
     if (nextCombo >= 2) callouts.push(`COMBO x${nextCombo}!`);
-    if (allClear) callouts.push('TABULEIRO LIMPO!');
+    if (gemsCleared > 0) {
+      callouts.push(
+        gemsCleared === 1 ? 'CRISTAL! +50' : `CRISTAIS x${gemsCleared}! +${gemsCleared * 50}`,
+      );
+    }
+    if (allClear) callouts.push('TABULEIRO LIMPO! +500');
+  } else if (state.combo > 0 && state.comboMovesLeft > 1) {
+    nextCombo = state.combo;
+    nextComboMovesLeft = state.comboMovesLeft - 1;
   } else {
     nextCombo = 0;
+    nextComboMovesLeft = 0;
   }
 
   const powerJustBecameReady = state.energy < 100 && nextEnergy >= 100;
 
+  let nextDailyObjective: DailyObjective | undefined = state.dailyObjective;
+  let dailyJustCompleted = false;
+  let nextStatus: GameState['status'] = 'playing';
+
+  if (state.mode === 'daily' && state.dailyObjective) {
+    const delta = state.dailyObjective.kind === 'lines' ? linesCleared : gemsCleared;
+    const updatedCurrent = Math.min(
+      state.dailyObjective.target,
+      state.dailyObjective.current + delta,
+    );
+    nextDailyObjective = {
+      ...state.dailyObjective,
+      current: updatedCurrent,
+    };
+    if (updatedCurrent >= state.dailyObjective.target) {
+      nextStatus = 'victory';
+      dailyJustCompleted = true;
+    }
+  }
+
+  const deal = createDealRng(state, rng);
   let roundRefilled = false;
   let finalTray = nextTray;
-  if (finalTray.every((p) => p === null)) {
-    finalTray = generateFairTray(board, rng);
+  let nextRoundCount = state.roundCount;
+  let nextGemRound = state.nextGemRound;
+
+  if (nextStatus === 'playing' && finalTray.every((p) => p === null)) {
+    nextRoundCount = state.roundCount + 1;
+    const spawnGem = nextRoundCount >= state.nextGemRound;
+    finalTray = generateFairTray(board, deal.rng, spawnGem);
+    if (spawnGem) {
+      nextGemRound = scheduleNextGemRound(state, nextRoundCount, deal.rng);
+    }
     nextHoldUsedThisRound = false;
     roundRefilled = true;
   }
@@ -353,18 +549,25 @@ export function placePiece(
   const preResolveState: GameState = {
     ...state,
     board,
+    gems,
     tray: finalTray,
     hold: nextHold,
     holdUsedThisRound: nextHoldUsedThisRound,
     score: state.score + pointsEarned,
     combo: nextCombo,
+    comboMovesLeft: nextComboMovesLeft,
     maxCombo: nextMaxCombo,
     linesClearedTotal: state.linesClearedTotal + linesCleared,
+    gemsCollectedTotal: state.gemsCollectedTotal + gemsCleared,
+    roundCount: nextRoundCount,
+    nextGemRound,
     energy: nextEnergy,
-    status: 'playing',
+    status: nextStatus,
+    ...(nextDailyObjective ? { dailyObjective: nextDailyObjective } : {}),
+    ...(deal.readSeedState() !== undefined ? { dailySeedState: deal.readSeedState() } : {}),
   };
 
-  const resolved = resolvePostActionState(preResolveState, rng);
+  const resolved = resolvePostActionState(preResolveState, deal.rng);
   if (resolved.callouts.length > 0) {
     callouts.push(...resolved.callouts);
   }
@@ -378,6 +581,8 @@ export function placePiece(
     clearedCells,
     zenReliefCells: resolved.zenReliefCells,
     zenReliefTriggered: resolved.zenReliefTriggered,
+    gemsCleared,
+    dailyJustCompleted,
     pointsEarned,
     allClear,
     roundRefilled,
@@ -431,15 +636,23 @@ export function holdTrayPiece(
     };
   }
 
+  const deal = createDealRng(state, rng);
   let nextTray: (Piece | null)[] = state.tray.slice();
   const prevHold = state.hold;
   let nextHoldUsedThisRound = true;
   let roundRefilled = false;
+  let nextRoundCount = state.roundCount;
+  let nextGemRound = state.nextGemRound;
 
   if (prevHold === null) {
     nextTray[trayIndex] = null;
     if (nextTray.every((p) => p === null)) {
-      nextTray = generateFairTray(state.board, rng);
+      nextRoundCount = state.roundCount + 1;
+      const spawnGem = nextRoundCount >= state.nextGemRound;
+      nextTray = generateFairTray(state.board, deal.rng, spawnGem);
+      if (spawnGem) {
+        nextGemRound = scheduleNextGemRound(state, nextRoundCount, deal.rng);
+      }
       nextHoldUsedThisRound = false;
       roundRefilled = true;
     }
@@ -452,9 +665,12 @@ export function holdTrayPiece(
     tray: nextTray,
     hold: piece,
     holdUsedThisRound: nextHoldUsedThisRound,
+    roundCount: nextRoundCount,
+    nextGemRound,
+    ...(deal.readSeedState() !== undefined ? { dailySeedState: deal.readSeedState() } : {}),
   };
 
-  const resolved = resolvePostActionState(preResolve, rng);
+  const resolved = resolvePostActionState(preResolve, deal.rng);
   return {
     state: resolved.state,
     changed: true,
@@ -506,7 +722,6 @@ export function useRotatePower(
 
   const { piece: rotated, changed } = rotatePiece90(piece);
   if (!changed) {
-    // Protect the player's 100% energy when tapping symmetric squares
     return {
       state,
       rotated: false,
@@ -542,7 +757,10 @@ export function useRotatePower(
   };
 }
 
-export function getPulseArea(centerRow: number, centerCol: number): { rMin: number; rMax: number; cMin: number; cMax: number } {
+export function getPulseArea(
+  centerRow: number,
+  centerCol: number,
+): { rMin: number; rMax: number; cMin: number; cMax: number } {
   return {
     rMin: Math.max(0, centerRow - 1),
     rMax: Math.min(GRID_SIZE - 1, centerRow + 1),
@@ -600,6 +818,7 @@ export function usePulsePower(
   }
 
   const board = cloneBoard(state.board);
+  const gems = cloneGems(state.gems);
   const { rMin, rMax, cMin, cMax } = getPulseArea(centerRow, centerCol);
   const clearedCells: ClearedCell[] = [];
 
@@ -607,8 +826,9 @@ export function usePulsePower(
     for (let c = cMin; c <= cMax; c++) {
       const color = board[r][c];
       if (color !== null) {
-        clearedCells.push({ row: r, col: c, color });
+        clearedCells.push({ row: r, col: c, color, hasGem: gems[r][c] });
         board[r][c] = null;
+        gems[r][c] = false;
       }
     }
   }
@@ -619,6 +839,7 @@ export function usePulsePower(
   const preResolve: GameState = {
     ...state,
     board,
+    gems,
     score: state.score + pointsEarned,
     energy: 0,
   };

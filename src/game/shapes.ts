@@ -152,9 +152,14 @@ export function createPieceFromShape(shape: ShapeDefinition, idSuffix?: string):
 
 export function rotatePiece90(piece: Piece): { piece: Piece; changed: boolean } {
   const currentNorm = normalizeCells(piece.cells);
-  const rotatedCells = normalizeCells(
-    currentNorm.map(([r, c]) => [c, piece.rows - 1 - r] as const),
-  );
+  const rawRotated = currentNorm.map(([r, c]) => [c, piece.rows - 1 - r] as const);
+  let minRow = Infinity;
+  let minCol = Infinity;
+  for (const [r, c] of rawRotated) {
+    if (r < minRow) minRow = r;
+    if (c < minCol) minCol = c;
+  }
+  const rotatedCells = normalizeCells(rawRotated);
   const changed = cellsKey(currentNorm) !== cellsKey(rotatedCells);
   if (!changed) {
     return {
@@ -166,6 +171,11 @@ export function rotatePiece90(piece: Piece): { piece: Piece; changed: boolean } 
     };
   }
   const { rows, cols } = getBounds(rotatedCells);
+  let nextGemCell: CellOffset | undefined;
+  if (piece.gemCell) {
+    const [gr, gc] = piece.gemCell;
+    nextGemCell = [gc - minRow, piece.rows - 1 - gr - minCol];
+  }
   return {
     piece: {
       ...piece,
@@ -173,6 +183,7 @@ export function rotatePiece90(piece: Piece): { piece: Piece; changed: boolean } 
       rows,
       cols,
       symmetric: false,
+      ...(nextGemCell ? { gemCell: nextGemCell } : {}),
     },
     changed: true,
   };

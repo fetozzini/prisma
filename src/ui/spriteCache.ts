@@ -21,7 +21,10 @@ export interface SpriteLayoutSpec {
 export interface SpriteCache {
   gridBlocks: Record<ColorId, HTMLCanvasElement>;
   trayBlocks: Record<ColorId, HTMLCanvasElement>;
+  gemGridBlocks: Record<ColorId, HTMLCanvasElement>;
+  gemTrayBlocks: Record<ColorId, HTMLCanvasElement>;
   ghostBlocks: Record<ColorId, HTMLCanvasElement>;
+  stoneBlock: HTMLCanvasElement;
   flashBlock: HTMLCanvasElement;
   lineHighlightCell: HTMLCanvasElement;
   pulseHighlightCell: HTMLCanvasElement;
@@ -65,6 +68,7 @@ function drawBeveledBlockToCtx(
   size: number,
   style: BlockStyle,
   theme: ThemePalette,
+  useWoodGrain = theme.woodGrain,
 ): void {
   const radius = Math.max(3, Math.round(size * 0.14));
   const bevel = Math.max(2.5, Math.min(size * 0.2, Math.round(size * 0.135 * 2) / 2));
@@ -73,12 +77,10 @@ function drawBeveledBlockToCtx(
   roundRectPath(ctx, 0, 0, size, size, radius);
   ctx.clip();
 
-  // Base fill
   ctx.fillStyle = style.base;
   ctx.fillRect(0, 0, size, size);
 
-  // Classic Block-Blast 4-facet 3D chamfer/bevel trapezoids
-  // Top bevel (bright highlight)
+  // Top bevel
   ctx.beginPath();
   ctx.moveTo(0, 0);
   ctx.lineTo(size, 0);
@@ -90,7 +92,7 @@ function drawBeveledBlockToCtx(
   ctx.fillStyle = 'rgba(255, 255, 255, 0.26)';
   ctx.fill();
 
-  // Left bevel (subtle lift)
+  // Left bevel
   ctx.beginPath();
   ctx.moveTo(0, 0);
   ctx.lineTo(bevel, bevel);
@@ -100,7 +102,7 @@ function drawBeveledBlockToCtx(
   ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
   ctx.fill();
 
-  // Right bevel (soft shadow)
+  // Right bevel
   ctx.beginPath();
   ctx.moveTo(size, 0);
   ctx.lineTo(size, size);
@@ -110,7 +112,7 @@ function drawBeveledBlockToCtx(
   ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
   ctx.fill();
 
-  // Bottom bevel (deep chamfer)
+  // Bottom bevel
   ctx.beginPath();
   ctx.moveTo(0, size);
   ctx.lineTo(bevel, size - bevel);
@@ -122,7 +124,7 @@ function drawBeveledBlockToCtx(
   ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
   ctx.fill();
 
-  // Inner raised face with subtle gradient (pre-rendered ONCE here, never per frame)
+  // Inner raised face gradient (pre-rendered ONCE here, never per frame)
   const faceX = bevel;
   const faceY = bevel;
   const faceSize = Math.max(2, size - bevel * 2);
@@ -135,8 +137,7 @@ function drawBeveledBlockToCtx(
   ctx.fillStyle = faceGrad;
   ctx.fill();
 
-  // Optional subtle wood-grain strokes for Madeira theme
-  if (theme.woodGrain && size >= 14) {
+  if (useWoodGrain && size >= 14) {
     ctx.save();
     roundRectPath(ctx, faceX, faceY, faceSize, faceSize, faceRadius);
     ctx.clip();
@@ -159,7 +160,7 @@ function drawBeveledBlockToCtx(
     ctx.restore();
   }
 
-  // Subtle top specular sheen bar inside raised face
+  // Subtle top specular sheen bar
   const sheenH = Math.max(2, faceSize * 0.16);
   const sheenPad = Math.max(1.5, faceSize * 0.09);
   roundRectPath(
@@ -173,7 +174,6 @@ function drawBeveledBlockToCtx(
   ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
   ctx.fill();
 
-  // Inner edge crease
   roundRectPath(ctx, faceX + 0.5, faceY + 0.5, faceSize - 1, faceSize - 1, faceRadius);
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
   ctx.lineWidth = 1;
@@ -181,16 +181,80 @@ function drawBeveledBlockToCtx(
 
   ctx.restore();
 
-  // Crisp outer definition border so adjacent blocks on 2px-gap grid stay distinct
   roundRectPath(ctx, 0.5, 0.5, size - 1, size - 1, radius);
   ctx.strokeStyle = theme.isDark ? 'rgba(0, 0, 0, 0.26)' : 'rgba(15, 23, 42, 0.18)';
   ctx.lineWidth = 1;
   ctx.stroke();
 }
 
-function buildBlockSprite(size: number, style: BlockStyle, theme: ThemePalette, dpr: number): HTMLCanvasElement {
+function drawCrystalStarOverlay(ctx: CanvasRenderingContext2D, size: number): void {
+  const cx = size * 0.5;
+  const cy = size * 0.52;
+  const outer = size * 0.31;
+  const inner = size * 0.12;
+
+  const traceStar = (rOut: number, rIn: number) => {
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const angle = (i * Math.PI) / 4 - Math.PI / 2;
+      const r = i % 2 === 0 ? rOut : rIn;
+      const x = cx + Math.cos(angle) * r;
+      const y = cy + Math.sin(angle) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  };
+
+  ctx.save();
+  // Dark contrast outer backing for readability on bright and dark tiles alike
+  traceStar(outer + 1.4, inner + 1.1);
+  ctx.fillStyle = 'rgba(10, 14, 22, 0.45)';
+  ctx.fill();
+
+  // Luminous golden-white 4-point star body
+  traceStar(outer, inner);
+  ctx.fillStyle = '#fff9db';
+  ctx.fill();
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = Math.max(0.8, size * 0.032);
+  ctx.stroke();
+
+  // Crisp inner crystal diamond facet
+  const core = size * 0.11;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - core);
+  ctx.lineTo(cx + core * 0.85, cy);
+  ctx.lineTo(cx, cy + core);
+  ctx.lineTo(cx - core * 0.85, cy);
+  ctx.closePath();
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function buildBlockSprite(
+  size: number,
+  style: BlockStyle,
+  theme: ThemePalette,
+  dpr: number,
+  withGem = false,
+): HTMLCanvasElement {
   const { canvas, ctx } = createCanvas(size, size, dpr);
   drawBeveledBlockToCtx(ctx, size, style, theme);
+  if (withGem) {
+    drawCrystalStarOverlay(ctx, size);
+  }
+  return canvas;
+}
+
+function buildStoneSprite(size: number, theme: ThemePalette, dpr: number): HTMLCanvasElement {
+  const { canvas, ctx } = createCanvas(size, size, dpr);
+  const stoneStyle: BlockStyle = theme.isDark
+    ? { base: '#434b59', highlight: '#5c6678', shade: '#2a303b', glow: 'transparent' }
+    : { base: '#94a3b8', highlight: '#b2c0d1', shade: '#64748b', glow: 'transparent' };
+  drawBeveledBlockToCtx(ctx, size, stoneStyle, theme, false);
   return canvas;
 }
 
@@ -207,13 +271,11 @@ function buildGhostSprite(
   ctx.globalAlpha = 0.36;
   ctx.fill();
 
-  // Subtle top bevel glint on ghost
   roundRectPath(ctx, 2, 2, size - 4, Math.max(3, size * 0.2), Math.max(2, radius * 0.5));
   ctx.fillStyle = style.highlight;
   ctx.globalAlpha = 0.34;
   ctx.fill();
 
-  // Crisp bright rim
   ctx.globalAlpha = 0.85;
   roundRectPath(ctx, 1, 1, size - 2, size - 2, Math.max(2, radius - 0.5));
   ctx.strokeStyle = style.highlight;
@@ -255,18 +317,15 @@ function buildBoardSurface(spec: SpriteLayoutSpec, theme: ThemePalette): HTMLCan
   const step = cellSize + cellGap;
   const boardRadius = 12;
 
-  // Board container (crisp frame with bottom lip — zero shadowBlur)
   roundRectPath(ctx, 0, 0, boardW, boardH, boardRadius);
   ctx.fillStyle = theme.boardBg;
   ctx.fill();
 
-  // Subtle bottom lip for physical weight
   roundRectPath(ctx, 0.5, 0.5, boardW - 1, boardH - 1, boardRadius);
   ctx.strokeStyle = theme.boardBorder;
   ctx.lineWidth = 1.5;
   ctx.stroke();
 
-  // 64 recessed empty grid cells
   const cellRadius = Math.max(3, Math.round(cellSize * 0.13));
   for (let r = 0; r < GRID_SIZE; r++) {
     for (let c = 0; c < GRID_SIZE; c++) {
@@ -277,7 +336,6 @@ function buildBoardSurface(spec: SpriteLayoutSpec, theme: ThemePalette): HTMLCan
       ctx.fillStyle = theme.cellEmpty;
       ctx.fill();
 
-      // Subtle top inset strip inside empty cell for tactile depth
       ctx.save();
       roundRectPath(ctx, x, y, cellSize, cellSize, cellRadius);
       ctx.clip();
@@ -307,7 +365,6 @@ function buildDockSurface(spec: SpriteLayoutSpec, theme: ThemePalette): HTMLCanv
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  // Vertical divider between 3-piece tray and RESERVA
   ctx.strokeStyle = theme.dockBorder;
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -315,7 +372,6 @@ function buildDockSurface(spec: SpriteLayoutSpec, theme: ThemePalette): HTMLCanv
   ctx.lineTo(dividerX, dockH - 12);
   ctx.stroke();
 
-  // Static RESERVA base card
   roundRectPath(ctx, holdX, holdY, holdW, holdH, 10);
   ctx.fillStyle = theme.holdBg;
   ctx.fill();
@@ -328,19 +384,26 @@ const COLOR_IDS: readonly ColorId[] = [0, 1, 2, 3, 4, 5];
 export function buildSpriteCache(spec: SpriteLayoutSpec, theme: ThemePalette): SpriteCache {
   const gridBlocks = {} as Record<ColorId, HTMLCanvasElement>;
   const trayBlocks = {} as Record<ColorId, HTMLCanvasElement>;
+  const gemGridBlocks = {} as Record<ColorId, HTMLCanvasElement>;
+  const gemTrayBlocks = {} as Record<ColorId, HTMLCanvasElement>;
   const ghostBlocks = {} as Record<ColorId, HTMLCanvasElement>;
 
   for (const id of COLOR_IDS) {
     const style = theme.blocks[id];
-    gridBlocks[id] = buildBlockSprite(spec.cellSize, style, theme, spec.dpr);
-    trayBlocks[id] = buildBlockSprite(spec.trayCellSize, style, theme, spec.dpr);
+    gridBlocks[id] = buildBlockSprite(spec.cellSize, style, theme, spec.dpr, false);
+    trayBlocks[id] = buildBlockSprite(spec.trayCellSize, style, theme, spec.dpr, false);
+    gemGridBlocks[id] = buildBlockSprite(spec.cellSize, style, theme, spec.dpr, true);
+    gemTrayBlocks[id] = buildBlockSprite(spec.trayCellSize, style, theme, spec.dpr, true);
     ghostBlocks[id] = buildGhostSprite(spec.cellSize, style, spec.dpr);
   }
 
   return {
     gridBlocks,
     trayBlocks,
+    gemGridBlocks,
+    gemTrayBlocks,
     ghostBlocks,
+    stoneBlock: buildStoneSprite(spec.cellSize, theme, spec.dpr),
     flashBlock: buildFlashSprite(spec.cellSize, spec.dpr),
     lineHighlightCell: buildHighlightSprite(spec.cellSize, theme.clearHighlight, spec.dpr),
     pulseHighlightCell: buildHighlightSprite(spec.cellSize, theme.pulseHighlight, spec.dpr),

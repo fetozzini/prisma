@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { createDailyChallengeState } from '../src/game/daily';
 import {
+  canUseSecondChance,
   createEmptyBoard,
   createInitialGameState,
   holdTrayPiece,
   placePiece,
   usePulsePower,
   useRotatePower,
+  useSecondChance,
 } from '../src/game/engine';
 import {
   findMagneticPlacement,
@@ -20,10 +23,15 @@ import {
   rotatePiece90,
 } from '../src/game/shapes';
 import {
+  checkMeritThemeUnlocks,
+  createDefaultPersistedData,
   deserializePersistedData,
+  getEffectiveDailyStreak,
+  recordDailyVictory,
   serializePersistedData,
   type PersistedData,
 } from '../src/game/storage';
+import { INITIAL_UNLOCKED_THEMES } from '../src/game/themes';
 import { GRID_SIZE, type GameState } from '../src/game/types';
 
 function seededRng(seed = 42): () => number {
@@ -173,41 +181,81 @@ describe('placement, simultaneous clears, combos, and All-Clear', () => {
     expect(res.clearedCols).toEqual([4]);
     expect(res.allClear).toBe(true);
     expect(res.callouts).toContain('DUPLO!');
-    expect(res.callouts).toContain('TABULEIRO LIMPO!');
-    // 1*2 (place) + 40*1 (double clear) + 300 (all clear) = 342
-    expect(res.pointsEarned).toBe(342);
+    expect(res.callouts).toContain('TABULEIRO LIMPO! +500');
+    // 1*2 (place) + 40*1 (double clear) + 500 (all clear) = 542
+    expect(res.pointsEarned).toBe(542);
     expect(res.state.combo).toBe(1);
+    expect(res.state.comboMovesLeft).toBe(3);
     expect(res.state.energy).toBeGreaterThan(0);
   });
 
-  it('multiplies points on consecutive streaks and resets combo on non-clearing move', () => {
+  it('keeps combo alive for 3 non-clearing moves and resets after grace window expires', () => {
     const board = createEmptyBoard();
     for (let c = 0; c < GRID_SIZE - 1; c++) {
       board[0][c] = 0;
       board[1][c] = 1;
     }
 
-    let state: GameState = {
+    const state: GameState = {
       ...createInitialGameState('classic', seededRng(3)),
       board,
       tray: [makePiece('dot_1', 'a'), makePiece('dot_1', 'b'), makePiece('dot_1', 'c')],
       combo: 0,
+      comboMovesLeft: 0,
     };
 
     const r1 = placePiece(state, { kind: 'tray', index: 0 }, 0, 7, seededRng(4));
     expect(r1.state.combo).toBe(1);
+    expect(r1.state.comboMovesLeft).toBe(3);
     expect(r1.pointsEarned).toBe(2 + 15 * 1);
 
     const r2 = placePiece(r1.state, { kind: 'tray', index: 1 }, 1, 7, seededRng(5));
     expect(r2.state.combo).toBe(2);
+    expect(r2.state.comboMovesLeft).toBe(3);
     expect(r2.callouts).toContain('COMBO x2!');
-    // Board is also cleared empty on r2! 2 + 15*2 + 300 = 332
+    // 2 + 15*2 + 500 (all clear) = 532
     expect(r2.allClear).toBe(true);
-    expect(r2.pointsEarned).toBe(2 + 15 * 2 + 300);
+    expect(r2.pointsEarned).toBe(2 + 15 * 2 + 500);
 
-    const r3 = placePiece(r2.state, { kind: 'tray', index: 2 }, 5, 5, seededRng(6));
-    expect(r3.state.combo).toBe(0);
-    expect(r3.roundRefilled).toBe(true);
+    // 1st non-clearing move -> combo persists, movesLeft drops 3 -> 2
+    const m1 = placePiece(r2.state, { kind: 'tray', index: 2 }, 5, 5, seededRng(6));
+    expect(m1.state.combo).toBe(2);
+    expect(m1.state.comboMovesLeft).toBe(2);
+    expect(m1.roundRefilled).toBe(true);
+
+    // Prepare 2 more safe non-clearing moves
+    const s2: GameState = {
+      ...m1.state,
+      tray: [makePiece('dot_1', 'd'), makePiece('dot_1', 'e'), makePiece('dot_1', 'f')],
+    };
+    const m2 = placePiece(s2, { kind: 'tray', index: 0 }, 6, 0, seededRng(7));
+    expect(m2.state.combo).toBe(2);
+    expect(m2.state.comboMovesLeft).toBe(1);
+
+    // 3rd non-clearing move -> grace expires, combo resets to 0
+    const m3 = placePiece(m2.state, { kind: 'tray', index: 1 }, 7, 7, seededRng(8));
+    expect(m3.state.combo).toBe(0);
+    expect(m3.state.comboMovesLeft).toBe(0);
+  });
+
+  it('shows INSANO! label on 4+ simultaneous line clears', () => {
+    const board = createEmptyBoard();
+    // Leave cols 0..3 open only on row 0; fill cols 0..3 on rows 1..7 and cols 4..7 on row 0
+    for (let c = 0; c < 4; c++) {
+      for (let r = 1; r < GRID_SIZE; r++) board[r][c] = 1;
+    }
+    for (let c = 4; c < GRID_SIZE; c++) board[0][c] = 2;
+
+    const state: GameState = {
+      ...createInitialGameState('classic', seededRng(9)),
+      board,
+      tray: [makePiece('bar_4h', 'quad'), makePiece('dot_1', 'q2'), makePiece('dot_1', 'q3')],
+    };
+
+    const res = placePiece(state, { kind: 'tray', index: 0 }, 0, 0, seededRng(10));
+    expect(res.clearedRows).toEqual([0]);
+    expect(res.clearedCols).toEqual([0, 1, 2, 3]);
+    expect(res.callouts).toContain('INSANO!');
   });
 });
 
@@ -349,38 +397,233 @@ describe('Classic Game Over vs Zen Relief', () => {
   });
 });
 
-describe('localStorage serialization round-trip', () => {
-  it('preserves exact board, tray, hold, scores, theme, and mode', () => {
+describe('localStorage serialization round-trip and v1 migration', () => {
+  it('preserves exact v2 state including gems, daily progress, stats, and unlocked themes', () => {
     const classic = createInitialGameState('classic', seededRng(50));
     classic.board[2][3] = 5;
+    classic.gems[2][3] = true;
     classic.score = 1234;
     classic.combo = 3;
+    classic.comboMovesLeft = 2;
     classic.energy = 66;
     classic.hold = makePiece('l_2', 'held');
     classic.holdUsedThisRound = true;
 
     const data: PersistedData = {
-      version: 1,
+      version: 2,
       activeMode: 'classic',
-      theme: 'wood',
+      theme: 'obsidian',
       soundEnabled: false,
-      bestScores: { classic: 2500, zen: 900 },
+      unlockedThemes: [...INITIAL_UNLOCKED_THEMES, 'obsidian'],
+      bestScores: { classic: 2500, zen: 900, daily: 400 },
       sessions: {
         classic,
         zen: createInitialGameState('zen', seededRng(51)),
+        daily: createDailyChallengeState('2026-12-27'),
+      },
+      stats: {
+        maxComboEver: 5,
+        totalLinesCleared: 42,
+        totalAllClears: 2,
+        totalGemsCollected: 7,
+        gamesPlayed: 4,
+      },
+      daily: {
+        lastCompletedDate: '2026-12-27',
+        currentStreak: 3,
+        bestStreak: 3,
+        completedDates: ['2026-12-25', '2026-12-26', '2026-12-27'],
       },
     };
 
-    const restored = deserializePersistedData(serializePersistedData(data));
-    expect(restored.theme).toBe('wood');
+    const restored = deserializePersistedData(serializePersistedData(data), '2026-12-27');
+    expect(restored.theme).toBe('obsidian');
     expect(restored.soundEnabled).toBe(false);
     expect(restored.bestScores.classic).toBe(2500);
     expect(restored.sessions.classic.board[2][3]).toBe(5);
-    expect(restored.sessions.classic.score).toBe(1234);
-    expect(restored.sessions.classic.combo).toBe(3);
-    expect(restored.sessions.classic.energy).toBe(66);
-    expect(restored.sessions.classic.hold?.id).toBe(classic.hold?.id);
-    expect(restored.sessions.classic.holdUsedThisRound).toBe(true);
+    expect(restored.sessions.classic.gems[2][3]).toBe(true);
+    expect(restored.sessions.classic.comboMovesLeft).toBe(2);
+    expect(restored.unlockedThemes).toContain('obsidian');
+    expect(restored.unlockedThemes).toContain('arctic'); // retroactively unlocked via totalAllClears >= 1
+    expect(restored.stats.totalAllClears).toBe(2);
+    expect(restored.daily.currentStreak).toBe(3);
+  });
+
+  it('migrates legacy v1 saves cleanly without losing board or score', () => {
+    const legacyBoard = createEmptyBoard();
+    legacyBoard[4][4] = 2;
+    const legacyRaw = JSON.stringify({
+      version: 1,
+      activeMode: 'classic',
+      theme: 'wood',
+      soundEnabled: true,
+      bestScores: { classic: 500, zen: 100 },
+      sessions: {
+        classic: {
+          board: legacyBoard,
+          tray: [makePiece('dot_1', 'old'), null, null],
+          hold: null,
+          holdUsedThisRound: false,
+          score: 320,
+          combo: 2,
+          maxCombo: 2,
+          linesClearedTotal: 5,
+          energy: 44,
+          mode: 'classic',
+          status: 'playing',
+        },
+      },
+    });
+
+    const migrated = deserializePersistedData(legacyRaw, '2026-12-27');
+    expect(migrated.theme).toBe('wood');
+    expect(migrated.sessions.classic.board[4][4]).toBe(2);
+    expect(migrated.sessions.classic.score).toBe(320);
+    expect(migrated.sessions.classic.gems[4][4]).toBe(false);
+    expect(migrated.sessions.classic.comboMovesLeft).toBe(3);
+    expect(migrated.sessions.daily.dailyDate).toBe('2026-12-27');
+  });
+});
+
+describe('Crystal gem bonus blocks', () => {
+  it('spawns a gemCell on tray when requested and preserves it on 90-degree rotation', () => {
+    const tray = generateFairTray(createEmptyBoard(), seededRng(77), true);
+    const gemPieces = tray.filter((p) => p.gemCell !== undefined);
+    expect(gemPieces).toHaveLength(1);
+
+    const bar = makePiece('bar_3h', 'gembar');
+    bar.gemCell = [0, 2]; // rightmost cell of 1x3 horizontal
+    const rotated = rotatePiece90(bar);
+    expect(rotated.changed).toBe(true);
+    expect(rotated.piece.gemCell).toEqual([2, 0]); // bottom cell of 3x1 vertical
+  });
+
+  it('awards +50 points and +35% energy when clearing a line containing a gem', () => {
+    const board = createEmptyBoard();
+    for (let c = 0; c < GRID_SIZE - 1; c++) {
+      board[0][c] = 1;
+    }
+    const dot = makePiece('dot_1', 'g');
+    dot.gemCell = [0, 0];
+
+    const state: GameState = {
+      ...createInitialGameState('classic', seededRng(88)),
+      board,
+      tray: [dot, makePiece('dot_1', 'g2'), makePiece('dot_1', 'g3')],
+      energy: 0,
+    };
+
+    const res = placePiece(state, { kind: 'tray', index: 0 }, 0, 7, seededRng(89));
+    expect(res.gemsCleared).toBe(1);
+    expect(res.callouts).toContain('CRISTAL! +50');
+    // 2 (place) + 15*1 (line) + 500 (all clear) + 50 (gem) = 567
+    expect(res.pointsEarned).toBe(567);
+    // 22 (line) + 35 (gem) = 57 energy
+    expect(res.state.energy).toBe(57);
+    expect(res.state.gems[0][7]).toBe(false);
+  });
+});
+
+describe('Fair Second Chance (Classic 100% energy revival)', () => {
+  it('allows 1x central 4x4 explosion revival when stuck at 100% energy', () => {
+    const board = createEmptyBoard();
+    for (let r = 0; r < GRID_SIZE; r++) {
+      for (let c = 0; c < GRID_SIZE; c++) {
+        if ((r + c) % 4 !== 0) board[r][c] = 2;
+      }
+    }
+    const stuck: GameState = {
+      ...createInitialGameState('classic', seededRng(90)),
+      board,
+      tray: [makePiece('sq_3x3', 'big'), null, null],
+      hold: null,
+      holdUsedThisRound: true,
+      energy: 100,
+      status: 'gameover',
+      secondChanceUsed: false,
+    };
+
+    expect(canUseSecondChance(stuck)).toBe(true);
+    const rev = useSecondChance(stuck, seededRng(91));
+    expect(rev.activated).toBe(true);
+    expect(rev.clearedCells.length).toBeGreaterThan(0);
+    expect(rev.state.status).toBe('playing');
+    expect(rev.state.energy).toBe(0);
+    expect(rev.state.secondChanceUsed).toBe(true);
+    // Central 4x4 cleared
+    for (let r = 2; r <= 5; r++) {
+      for (let c = 2; c <= 5; c++) {
+        expect(rev.state.board[r][c]).toBeNull();
+      }
+    }
+
+    // Cannot trigger a second time in the same run
+    const stuckAgain: GameState = { ...rev.state, energy: 100, status: 'gameover' };
+    expect(canUseSecondChance(stuckAgain)).toBe(false);
+  });
+});
+
+describe('Deterministic Daily Challenge and streaks', () => {
+  it('produces identical board, objective, and initial tray for the same YYYY-MM-DD', () => {
+    const a = createDailyChallengeState('2026-12-27');
+    const b = createDailyChallengeState('2026-12-27');
+    const c = createDailyChallengeState('2026-12-28');
+
+    expect(a.board).toEqual(b.board);
+    expect(a.gems).toEqual(b.gems);
+    expect(a.dailyObjective).toEqual(b.dailyObjective);
+    expect(a.tray.map((p) => p?.shapeId)).toEqual(b.tray.map((p) => p?.shapeId));
+    expect(a.board).not.toEqual(c.board);
+  });
+
+  it('tracks victory, consecutive-day streak, and same-day idempotency', () => {
+    const data = createDefaultPersistedData('2026-12-27');
+    expect(recordDailyVictory(data, '2026-12-27')).toBe(true);
+    expect(data.daily.currentStreak).toBe(1);
+    // Same day again is idempotent
+    expect(recordDailyVictory(data, '2026-12-27')).toBe(false);
+    expect(data.daily.currentStreak).toBe(1);
+
+    // Next consecutive day increments streak
+    expect(recordDailyVictory(data, '2026-12-28')).toBe(true);
+    expect(data.daily.currentStreak).toBe(2);
+    expect(getEffectiveDailyStreak(data.daily, '2026-12-29')).toBe(2);
+    // Skipping a day resets effective streak to 0
+    expect(getEffectiveDailyStreak(data.daily, '2026-12-30')).toBe(0);
+  });
+
+  it('marks daily challenge status as victory when objective target is reached', () => {
+    const board = createEmptyBoard();
+    for (let c = 0; c < GRID_SIZE - 1; c++) board[0][c] = 0;
+
+    const daily: GameState = {
+      ...createDailyChallengeState('2026-12-27'),
+      board,
+      tray: [makePiece('dot_1', 'win'), null, null],
+      dailyObjective: { kind: 'lines', target: 1, current: 0, label: 'Limpe 1 linha' },
+    };
+
+    const res = placePiece(daily, { kind: 'tray', index: 0 }, 0, 7, seededRng(99));
+    expect(res.dailyJustCompleted).toBe(true);
+    expect(res.state.status).toBe('victory');
+    expect(res.state.dailyObjective?.current).toBe(1);
+  });
+});
+
+describe('Merit theme unlocks', () => {
+  it('unlocks obsidian at 2500 pts or Combo x5 and arctic on All-Clear or Daily victory', () => {
+    const data = createDefaultPersistedData('2026-12-27');
+    expect(data.unlockedThemes).toEqual([...INITIAL_UNLOCKED_THEMES]);
+
+    const highScoreState: GameState = {
+      ...createInitialGameState('classic', seededRng(111)),
+      score: 2500,
+    };
+    const u1 = checkMeritThemeUnlocks(data, highScoreState);
+    expect(u1).toEqual(['obsidian']);
+
+    const u2 = checkMeritThemeUnlocks(data, highScoreState, { dailyWon: true });
+    expect(u2).toEqual(['arctic']);
   });
 });
 

@@ -207,6 +207,7 @@ function pickWeightedShape(
 export function generateFairTray(
   board: (ColorId | null)[][],
   rng: () => number = Math.random,
+  spawnGem = false,
 ): [Piece, Piece, Piece] {
   const occupancy = boardOccupancy(board);
   const maxHeavy = occupancy > 0.5 ? 1 : 2;
@@ -273,10 +274,22 @@ export function generateFairTray(
     }
   }
 
-  // Slight shuffle so the guaranteed piece isn't always in the same slot
-  return [
+  const tray: [Piece, Piece, Piece] = [
     createPieceFromShape(chosen[0]),
     createPieceFromShape(chosen[1]),
     createPieceFromShape(chosen[2]),
   ];
+
+  if (spawnGem) {
+    const pieceIdx = Math.min(2, Math.floor(rng() * 3));
+    const targetPiece = tray[pieceIdx];
+    const cellIdx = Math.min(
+      targetPiece.cells.length - 1,
+      Math.floor(rng() * targetPiece.cells.length),
+    );
+    const [gr, gc] = targetPiece.cells[cellIdx];
+    targetPiece.gemCell = [gr, gc];
+  }
+
+  return tray;
 }

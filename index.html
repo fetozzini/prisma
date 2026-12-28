@@ -9,7 +9,7 @@
     <title>PRISMA — Puzzle Tático 8x8</title>
     <meta
       name="description"
-      content="PRISMA é um puzzle tático 8x8 mobile-first, responsivo, offline e sem anúncios, com Smart RNG, slot de reserva, poderes e 4 temas."
+      content="PRISMA é um puzzle tático 8x8 mobile-first, responsivo, offline e sem anúncios, com Smart RNG, slot de reserva, poderes, Desafio Diário e temas desbloqueáveis."
     />
     <meta name="theme-color" content="#0f1319" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -30,7 +30,7 @@
       <header class="hud-header">
         <div class="top-bar">
           <div class="brand">
-            <img src="./icon.svg" alt="" class="brand-icon" width="22" height="22" aria-hidden="true" />
+            <img src="./icon.svg" alt="" class="brand-icon" width="21" height="21" aria-hidden="true" />
             <h1 class="brand-title">PRISMA</h1>
             <span id="combo-badge" class="combo-badge hidden" aria-live="polite">x2</span>
           </div>
@@ -43,6 +43,19 @@
               Neon
             </button>
             <button
+              id="btn-stats"
+              type="button"
+              class="icon-btn"
+              aria-label="Estatísticas e temas"
+              title="Estatísticas"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="20" x2="18" y2="10"></line>
+                <line x1="12" y1="20" x2="12" y2="4"></line>
+                <line x1="6" y1="20" x2="6" y2="14"></line>
+              </svg>
+            </button>
+            <button
               id="btn-sound"
               type="button"
               class="icon-btn"
@@ -50,11 +63,11 @@
               aria-pressed="true"
               title="Som"
             >
-              <svg id="icon-sound-on" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg id="icon-sound-on" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
                 <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
               </svg>
-              <svg id="icon-sound-off" class="hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg id="icon-sound-off" class="hidden" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
                 <line x1="23" y1="9" x2="17" y2="15"></line>
                 <line x1="17" y1="9" x2="23" y2="15"></line>
@@ -67,7 +80,7 @@
               aria-label="Reiniciar partida"
               title="Reiniciar"
             >
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
                 <polyline points="3 3 3 8 8 8"></polyline>
               </svg>
@@ -84,6 +97,16 @@
             <div class="score-pair">
               <span class="score-label">Rec</span>
               <strong id="best-value" class="score-number score-best">0</strong>
+            </div>
+            <div
+              id="streak-pips"
+              class="streak-pips hidden"
+              aria-label="Jogadas restantes para manter o combo"
+              title="Jogadas restantes para manter o combo"
+            >
+              <span class="pip"></span>
+              <span class="pip"></span>
+              <span class="pip"></span>
             </div>
           </div>
 
@@ -126,6 +149,11 @@
           </div>
         </div>
 
+        <div id="daily-goal-bar" class="daily-goal-bar hidden" aria-live="polite">
+          <span id="daily-goal-label" class="daily-goal-label">Desafio do dia</span>
+          <span id="daily-goal-progress" class="daily-goal-progress">0/12</span>
+        </div>
+
         <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite">
           <span id="status-banner-text"></span>
           <button id="btn-cancel-power" type="button" class="banner-cancel hidden">Cancelar</button>
@@ -137,7 +165,10 @@
       </main>
     </div>
 
-    <!-- Game Over Modal (Classic mode) -->
+    <!-- Discreet unlock toast (zero backdrop-filter, non-blocking) -->
+    <div id="unlock-toast" class="unlock-toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Game Over Modal (Classic & Daily modes) -->
     <div id="modal-gameover" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gameover-title">
       <div class="modal-card">
         <h2 id="gameover-title" class="modal-title">Fim de jogo</h2>
@@ -160,9 +191,73 @@
             <strong id="go-max-combo" class="stat-val">x0</strong>
           </div>
         </div>
+        <button id="btn-go-survive" type="button" class="btn-survive hidden">
+          ⚡ Sobreviver (Usar Energia)
+        </button>
         <div class="modal-actions">
           <button id="btn-go-zen" type="button" class="btn-secondary">Modo Zen</button>
           <button id="btn-go-retry" type="button" class="btn-primary">Jogar de novo</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Daily Victory Modal -->
+    <div id="modal-daily-win" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="daily-win-title">
+      <div class="modal-card">
+        <div class="victory-seal" aria-hidden="true">✦</div>
+        <h2 id="daily-win-title" class="modal-title">Desafio concluído!</h2>
+        <p id="daily-win-subtitle" class="modal-subtitle">Objetivo do dia alcançado.</p>
+        <div class="modal-stats">
+          <div class="stat-box">
+            <span class="stat-label">Sequência Diária</span>
+            <strong id="dw-streak" class="stat-val">1 dia</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Pontos</span>
+            <strong id="dw-score" class="stat-val">0</strong>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-dw-classic" type="button" class="btn-secondary">Clássico</button>
+          <button id="btn-dw-close" type="button" class="btn-primary">Fechar</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Stats & Merit Themes Modal -->
+    <div id="modal-stats" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="stats-title">
+      <div class="modal-card modal-stats-card">
+        <div class="modal-header-row">
+          <h2 id="stats-title" class="modal-title">Estatísticas</h2>
+          <button id="btn-stats-close" type="button" class="icon-btn" aria-label="Fechar estatísticas">✕</button>
+        </div>
+
+        <div class="modal-stats stats-grid-5">
+          <div class="stat-box">
+            <span class="stat-label">Recorde Clássico</span>
+            <strong id="st-best-classic" class="stat-val">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Maior Combo</span>
+            <strong id="st-max-combo" class="stat-val">x0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Linhas Limpas</span>
+            <strong id="st-total-lines" class="stat-val">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Tabuleiros Limpos</span>
+            <strong id="st-all-clears" class="stat-val">0</strong>
+          </div>
+          <div class="stat-box stat-box-wide">
+            <span class="stat-label">Sequência do Desafio Diário</span>
+            <strong id="st-daily-streak" class="stat-val">0 dias</strong>
+          </div>
+        </div>
+
+        <div class="themes-section">
+          <h3 class="themes-heading">Temas</h3>
+          <div id="themes-list" class="themes-list"></div>
         </div>
       </div>
     </div>

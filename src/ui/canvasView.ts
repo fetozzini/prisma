@@ -1,6 +1,6 @@
 import { getPulseArea } from '../game/engine';
 import { findMagneticPlacement, previewPlacement } from '../game/rng';
-import type { ThemePalette } from '../game/themes';
+import { lerpRgbCss, parseHexRgb, type RgbTuple, type ThemePalette } from '../game/themes';
 import {
   GRID_SIZE,
   type ClearedCell,
@@ -47,19 +47,16 @@ interface DragState {
   offsetY: number;
   pickupElapsed: number;
   visualScale: number;
-  // Discrete preview memoization
   lastMemoKey: string;
   lastPrimaryValid: boolean;
   lastPreviewRow: number;
   lastPreviewCol: number;
-  // Projected valid snap target
   hoverRow: number;
   hoverCol: number;
   hoverValid: boolean;
   wouldClearRows: number[];
   wouldClearCols: number[];
   hoverHold: boolean;
-  // Smooth ghost visual position (dragged piece itself stays 1:1 on pointer)
   ghostX: number;
   ghostY: number;
   ghostInitialized: boolean;
@@ -82,6 +79,7 @@ interface ClearAnimCell {
   row: number;
   col: number;
   color: ColorId;
+  hasGem: boolean;
   colorHex: string;
   delay: number;
   elapsed: number;
@@ -115,11 +113,12 @@ const MAX_PARTICLES = 60;
 const MAX_CALLOUTS = 8;
 const PICKUP_ANIM_DURATION = 0.07; // 70ms snappy elastic pickup pop
 const SETTLE_ANIM_DURATION = 0.05; // 50ms crisp placement settle
-const CLEAR_CELL_DURATION = 0.085; // ~150ms total cascading sweep with stagger
+const CLEAR_CELL_DURATION = 0.085; // ~150ms cascading sweep with stagger
 const CLEAR_STAGGER_STEP = 0.009;
 const CLEAR_FLASH_TIME = 0.028;
 const TRAY_REST_SCALE = 0.58;
 const MAGNETIC_MARGIN = 0.35;
+const GAMEOVER_CASCADE_ROW_STEP = 0.044; // rows 7..0 ~400ms total
 
 function pointInRect(px: number, py: number, rect: Rect): boolean {
   return px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h;
@@ -144,6 +143,22 @@ function strokeRoundRect(
   ctx.stroke();
 }
 
+function elasticPopScale(progress: number): number {
+  if (progress < 0.14) {
+    const t = progress / 0.14;
+    return 0.45 + (1.24 - 0.45) * (1 - (1 - t) * (1 - t));
+  }
+  if (progress < 0.24) {
+    const t = (progress - 0.14) / 0.1;
+    return 1.24 + (0.96 - 1.24) * t;
+  }
+  if (progress < 0.32) {
+    const t = (progress - 0.24) / 0.08;
+    return 0.96 + (1.0 - 0.96) * t;
+  }
+  return 1.0;
+}
+
 export class PrismaCanvasView {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -161,7 +176,14 @@ export class PrismaCanvasView {
   private elapsed = 0;
   private boardVersion = 0;
 
-  // Stable slot weights per 3-piece round so remaining pieces never shift sideways
+  // Cached combo background color interpolation
+  private bgRgb: RgbTuple;
+  private comboRgb: RgbTuple;
+  private comboBgMix = 0;
+  private lastBgMix = -1;
+  private currentBgFill: string;
+
+  // Stable slot weights per 3-piece round
   private lastTrayIds: [string, string, string] = ['', '', ''];
   private roundSlotWeights: [number, number, number] = [3, 3, 3];
 
@@ -176,15 +198,22 @@ export class PrismaCanvasView {
   private readonly calloutPool: FloatingCallout[];
   private calloutCursor = 0;
 
-  // Reusable lookup bitmasks for highlighted lines (zero Set allocations per frame)
+  // Reusable lookup bitmasks for color-match preview
   private readonly clearRowMask = new Uint8Array(GRID_SIZE);
   private readonly clearColMask = new Uint8Array(GRID_SIZE);
 
+  // Micro hit-stop (25ms visual freeze on FX while drag stays 100% live!)
+  private hitStopTimer = 0;
   private shakeTimer = 0;
   private shakeDuration = 0;
   private shakeMagnitude = 0;
   private holdPulseTimer = 0;
   private rotateSpinSlot: { source: PieceSource; progress: number } | null = null;
+
+  // Bottom-to-top Game Over petrification cascade
+  private gameOverCascadeActive = false;
+  private gameOverCascadeElapsed = 0;
+
   private resizeObserver: ResizeObserver | null = null;
 
   constructor(
@@ -200,6 +229,10 @@ export class PrismaCanvasView {
     this.state = initialState;
     this.theme = initialTheme;
     this.callbacks = callbacks;
+
+    this.bgRgb = parseHexRgb(initialTheme.bg);
+    this.comboRgb = parseHexRgb(initialTheme.comboTint);
+    this.currentBgFill = initialTheme.bg;
 
     this.particlePool = Array.from({ length: MAX_PARTICLES }, () => ({
       active: false,
@@ -218,6 +251,7 @@ export class PrismaCanvasView {
       row: Math.floor(idx / GRID_SIZE),
       col: idx % GRID_SIZE,
       color: 0,
+      hasGem: false,
       colorHex: '#ffffff',
       delay: 0,
       elapsed: 0,
@@ -253,6 +287,10 @@ export class PrismaCanvasView {
     if (weightsChanged) {
       this.layout = this.computeLayout(this.layout.width, this.layout.height);
     }
+    if (state.status === 'playing' && this.gameOverCascadeActive) {
+      this.gameOverCascadeActive = false;
+      this.gameOverCascadeElapsed = 0;
+    }
     if (this.drag) {
       if (state.status !== 'playing') {
         this.drag = null;
@@ -264,6 +302,10 @@ export class PrismaCanvasView {
 
   setTheme(theme: ThemePalette): void {
     this.theme = theme;
+    this.bgRgb = parseHexRgb(theme.bg);
+    this.comboRgb = parseHexRgb(theme.comboTint);
+    this.lastBgMix = -1;
+    this.currentBgFill = lerpRgbCss(this.bgRgb, this.comboRgb, this.comboBgMix);
     this.sprites = this.rebuildSprites();
   }
 
@@ -277,12 +319,22 @@ export class PrismaCanvasView {
       power === 'pulse' ? 'crosshair' : power === 'rotate' ? 'pointer' : 'default';
   }
 
+  triggerGameOverCascade(): void {
+    this.gameOverCascadeActive = true;
+    this.gameOverCascadeElapsed = 0;
+    this.drag = null;
+  }
+
+  clearGameOverCascade(): void {
+    this.gameOverCascadeActive = false;
+    this.gameOverCascadeElapsed = 0;
+  }
+
   triggerPlacementPop(cells: ClearedCell[]): void {
     for (let i = 0; i < cells.length; i++) {
       const c = cells[i];
       const idx = c.row * GRID_SIZE + c.col;
       this.settleTimers[idx] = SETTLE_ANIM_DURATION;
-      // If player places rapidly onto a cell still sweeping from prior clear, cancel old sweep
       this.clearPool[idx].active = false;
     }
   }
@@ -290,17 +342,18 @@ export class PrismaCanvasView {
   triggerClearFX(
     clearedCells: ClearedCell[],
     linesCleared: number,
+    combo: number,
     callouts: string[],
     pointsEarned: number,
-    kind: 'clear' | 'zen' | 'pulse' = 'clear',
+    kind: 'clear' | 'zen' | 'pulse' | 'revive' = 'clear',
     clearedRows: number[] = [],
     clearedCols: number[] = [],
   ): void {
     const { boardRect, boardPad, cellSize, step } = this.layout;
     const isPulse = kind === 'pulse';
     const isZen = kind === 'zen';
+    const isRevive = kind === 'revive';
 
-    // Map stagger order along cleared rows/columns for snappy cascading sweep (~150ms total)
     const rowSet = new Set(clearedRows);
     const colSet = new Set(clearedCols);
 
@@ -317,20 +370,25 @@ export class PrismaCanvasView {
         staggerIndex = cell.col;
       } else if (colSet.has(cell.col)) {
         staggerIndex = cell.row;
+      } else if (isRevive) {
+        staggerIndex = Math.abs(cell.row - 3.5) + Math.abs(cell.col - 3.5);
       }
 
       anim.active = true;
       anim.row = cell.row;
       anim.col = cell.col;
       anim.color = cell.color;
-      anim.colorHex = isPulse
-        ? this.theme.pulseHighlight
-        : this.theme.blocks[cell.color].base;
+      anim.hasGem = Boolean(cell.hasGem);
+      anim.colorHex = cell.hasGem
+        ? '#fde047'
+        : isPulse || isRevive
+          ? this.theme.pulseHighlight
+          : this.theme.blocks[cell.color].base;
       anim.delay = isZen ? Math.min(0.08, staggerIndex * 0.01) : staggerIndex * CLEAR_STAGGER_STEP;
       anim.elapsed = 0;
-      anim.duration = isZen ? 0.14 : CLEAR_CELL_DURATION;
+      anim.duration = isZen ? 0.14 : isRevive ? 0.12 : CLEAR_CELL_DURATION;
       anim.sparksSpawned = false;
-      anim.isPulse = isPulse;
+      anim.isPulse = isPulse || isRevive;
 
       sumX += boardRect.x + boardPad + cell.col * step + cellSize * 0.5;
       sumY += boardRect.y + boardPad + cell.row * step + cellSize * 0.5;
@@ -347,29 +405,33 @@ export class PrismaCanvasView {
 
     for (let i = 0; i < callouts.length; i++) {
       const label = callouts[i];
-      const color =
-        label.includes('LIMPO') || label.includes('ZEN')
+      const color = label.includes('CRISTA')
+        ? '#fde047'
+        : label.includes('LIMPO') || label.includes('ZEN') || label.includes('CHANCE')
           ? this.theme.accent
           : label.includes('PULSO')
             ? this.theme.pulseHighlight
             : this.theme.text;
-      const fontSize = label.includes('COMBO') || label.includes('LIMPO') ? 24 : 21;
-      const y = Math.max(boardRect.y + 38, centerY - 30 - i * 26);
+      const fontSize =
+        label.includes('INSANO') || label.includes('LIMPO') || label.includes('COMBO') ? 24 : 21;
+      const y = Math.max(boardRect.y + 42, centerY - 30 - i * 27);
       this.spawnCallout(label, boardRect.x + boardRect.w * 0.5, y, color, fontSize);
     }
 
-    // Micro screen-shake strictly ONLY on combos of 2+ lines
-    if (kind === 'clear' && linesCleared >= 2) {
-      this.shakeMagnitude = Math.min(6, 2.0 + linesCleared * 1.0);
-      this.shakeDuration = 0.14;
-      this.shakeTimer = 0.14;
+    // Micro hit-stop (~25ms) + short screen-shake (3px–5px) on 2+ lines, Combo x3+, or Second Chance
+    if ((kind === 'clear' && (linesCleared >= 2 || combo >= 3)) || isRevive) {
+      this.hitStopTimer = 0.025;
+      this.shakeMagnitude =
+        linesCleared >= 3 || combo >= 5 || isRevive ? 5 : linesCleared >= 2 ? 4 : 3;
+      this.shakeDuration = 0.13;
+      this.shakeTimer = 0.13;
     }
   }
 
   triggerCenterCallout(text: string, color?: string): void {
     const cx = this.layout.boardRect.x + this.layout.boardRect.w * 0.5;
     const cy = this.layout.boardRect.y + this.layout.boardRect.h * 0.5;
-    this.spawnCallout(text, cx, cy, color ?? this.theme.accent, 21);
+    this.spawnCallout(text, cx, cy, color ?? this.theme.accent, 22);
   }
 
   triggerRotateSpin(source: PieceSource): void {
@@ -409,7 +471,10 @@ export class PrismaCanvasView {
     }
 
     let changed = false;
-    if (isFreshRound || (this.lastTrayIds[0] === '' && this.lastTrayIds[1] === '' && this.lastTrayIds[2] === '')) {
+    if (
+      isFreshRound ||
+      (this.lastTrayIds[0] === '' && this.lastTrayIds[1] === '' && this.lastTrayIds[2] === '')
+    ) {
       for (let i = 0; i < 3; i++) {
         const piece = tray[i];
         if (piece) {
@@ -421,7 +486,6 @@ export class PrismaCanvasView {
         }
       }
     } else {
-      // Handle Hold swap or Rotate power changing a single piece's width
       for (let i = 0; i < 3; i++) {
         const piece = tray[i];
         if (piece && ids[i] !== this.lastTrayIds[i]) {
@@ -444,7 +508,7 @@ export class PrismaCanvasView {
       this.particleCursor = (this.particleCursor + 1) % MAX_PARTICLES;
 
       const angle = Math.random() * Math.PI * 2;
-      const speed = 90 + Math.random() * 170;
+      const speed = 90 + Math.random() * 175;
       p.active = true;
       p.x = x + (Math.random() - 0.5) * 12;
       p.y = y + (Math.random() - 0.5) * 12;
@@ -462,14 +526,14 @@ export class PrismaCanvasView {
     this.calloutCursor = (this.calloutCursor + 1) % MAX_CALLOUTS;
 
     ft.active = true;
-    ft.x = Math.max(84, Math.min(this.layout.width - 84, x));
+    ft.x = Math.max(96, Math.min(this.layout.width - 96, x));
     ft.y = y;
-    ft.vy = -62;
+    ft.vy = -58;
     ft.text = text;
     ft.color = color;
     ft.fontSize = fontSize;
-    ft.maxLife = 0.78;
-    ft.life = 0.78;
+    ft.maxLife = 0.86;
+    ft.life = 0.86;
   }
 
   private rebuildSprites(): SpriteCache {
@@ -543,7 +607,6 @@ export class PrismaCanvasView {
   }
 
   private computeLayout(width: number, height: number): LayoutMetrics {
-    // Proportional dock (~22%-24% of stage height) leaving maximum room for the 8x8 board
     const dockH = Math.round(Math.max(114, Math.min(176, height * 0.235)));
     const gapBetween = Math.max(8, Math.min(14, Math.round(height * 0.016)));
 
@@ -551,10 +614,11 @@ export class PrismaCanvasView {
     const availBoardH = height - dockH - gapBetween - 2;
     const rawBoardSide = Math.max(220, Math.min(availW, availBoardH));
 
-    // Tight 2px-3px internal gap so filled squares look bold, big, and solid
     const cellGap = rawBoardSide >= 430 ? 3 : 2;
     const boardPad = 4;
-    const cellSize = Math.floor((rawBoardSide - boardPad * 2 - cellGap * (GRID_SIZE - 1)) / GRID_SIZE);
+    const cellSize = Math.floor(
+      (rawBoardSide - boardPad * 2 - cellGap * (GRID_SIZE - 1)) / GRID_SIZE,
+    );
     const step = cellSize + cellGap;
     const boardSide = cellSize * GRID_SIZE + cellGap * (GRID_SIZE - 1) + boardPad * 2;
 
@@ -615,7 +679,6 @@ export class PrismaCanvasView {
       h: holdRect.h - 29,
     };
 
-    // Resting tray piece scale ~0.58x (within 0.55x-0.62x target range)
     const trayCellSize = Math.max(12, Math.round(cellSize * TRAY_REST_SCALE));
     const trayCellGap = Math.max(1, Math.round(cellGap * TRAY_REST_SCALE));
 
@@ -666,7 +729,6 @@ export class PrismaCanvasView {
   private updateDragProjection(drag: DragState): void {
     const { boardRect, boardPad, cellGap, step, holdRect } = this.layout;
 
-    // Hold drop zone checks raw pointer so thumb easily hits RESERVA
     if (drag.source.kind === 'tray' && pointInRect(drag.pointerX, drag.pointerY, holdRect)) {
       drag.hoverHold = true;
       drag.hoverValid = false;
@@ -694,7 +756,6 @@ export class PrismaCanvasView {
     const gridRow = Math.round(floatRow);
     const gridCol = Math.round(floatCol);
 
-    // Memoize fast-path: if primary discrete cell was already valid and unchanged, skip all math!
     if (
       drag.lastPrimaryValid &&
       drag.hoverRow === gridRow &&
@@ -704,7 +765,6 @@ export class PrismaCanvasView {
       return;
     }
 
-    // Discrete magnetic band key (0.15 = exact 0.5 - 0.35 neighbor pull threshold)
     const dRow = floatRow - gridRow;
     const dCol = floatCol - gridCol;
     const qRow = dRow < -0.15 ? -1 : dRow > 0.15 ? 1 : 0;
@@ -750,7 +810,6 @@ export class PrismaCanvasView {
       drag.ghostInitialized = true;
     }
 
-    // Preview line-clear simulation memoized strictly by discrete snapped (row, col)
     if (snap.row !== drag.lastPreviewRow || snap.col !== drag.lastPreviewCol) {
       drag.lastPreviewRow = snap.row;
       drag.lastPreviewCol = snap.col;
@@ -764,7 +823,6 @@ export class PrismaCanvasView {
     if (this.state.status !== 'playing') return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
 
-    // Refresh cached origin once on pointerdown so pointermove never hits layout
     this.refreshCanvasOrigin();
     const px = e.clientX - this.canvasLeft;
     const py = e.clientY - this.canvasTop;
@@ -789,7 +847,7 @@ export class PrismaCanvasView {
       return;
     }
 
-    // Non-blocking drag start: always allowed even during active clear animations!
+    // Non-blocking drag start: always allowed even during clear sweeps or hit-stop!
     const slot = this.hitTestSlot(px, py);
     if (!slot) return;
     const piece = slot.kind === 'tray' ? this.state.tray[slot.index] : this.state.hold;
@@ -842,7 +900,6 @@ export class PrismaCanvasView {
     const drag = this.drag;
     if (!drag || e.pointerId !== drag.pointerId) return;
 
-    // 1:1 instant position tracking — zero lerp lag on the dragged piece
     drag.pointerX = px;
     drag.pointerY = py;
     this.updateDragProjection(drag);
@@ -862,7 +919,6 @@ export class PrismaCanvasView {
     const drag = this.drag;
     if (!drag || e.pointerId !== drag.pointerId) return;
 
-    // Ensure final pointerup coordinates are projected before committing drop
     drag.pointerX = e.clientX - this.canvasLeft;
     drag.pointerY = e.clientY - this.canvasTop;
     this.updateDragProjection(drag);
@@ -878,7 +934,6 @@ export class PrismaCanvasView {
       return;
     }
 
-    // Play invalid feedback only if dropped over/near the board area
     const visualY = drag.pointerY + drag.offsetY;
     if (pointInRect(drag.pointerX, visualY, this.layout.boardRect)) {
       this.callbacks.onInvalidDrop();
@@ -905,9 +960,9 @@ export class PrismaCanvasView {
   }
 
   private update(dt: number): void {
+    // Always keep dragged piece responsive even during micro hit-stop!
     const drag = this.drag;
     if (drag) {
-      // Snappy ~70ms pickup elastic pop: trayBlockScale -> 1.05 -> 1.0
       if (drag.pickupElapsed < PICKUP_ANIM_DURATION) {
         drag.pickupElapsed += dt;
         const t = Math.min(1, drag.pickupElapsed / PICKUP_ANIM_DURATION);
@@ -924,7 +979,6 @@ export class PrismaCanvasView {
         drag.visualScale = 1;
       }
 
-      // Smoothly pull ghost preview toward magnetic snapped target
       if (drag.hoverValid && drag.ghostInitialized) {
         const originX = this.layout.boardRect.x + this.layout.boardPad;
         const originY = this.layout.boardRect.y + this.layout.boardPad;
@@ -936,8 +990,18 @@ export class PrismaCanvasView {
       }
     }
 
-    if (this.shakeTimer > 0) {
-      this.shakeTimer = Math.max(0, this.shakeTimer - dt);
+    // Smooth combo background color transition
+    const targetMix =
+      this.state.combo <= 1 ? 0 : Math.min(1, (this.state.combo - 1) * 0.18);
+    this.comboBgMix += (targetMix - this.comboBgMix) * (1 - Math.exp(-6 * dt));
+    if (Math.abs(this.comboBgMix - this.lastBgMix) > 0.004) {
+      this.lastBgMix = this.comboBgMix;
+      this.currentBgFill = lerpRgbCss(this.bgRgb, this.comboRgb, this.comboBgMix);
+    }
+
+    // Game Over cascade timer runs smoothly
+    if (this.gameOverCascadeActive) {
+      this.gameOverCascadeElapsed += dt;
     }
 
     if (this.holdPulseTimer > 0) {
@@ -949,14 +1013,22 @@ export class PrismaCanvasView {
       if (this.rotateSpinSlot.progress >= 1) this.rotateSpinSlot = null;
     }
 
-    // Placement settle timers (50ms)
+    // Micro hit-stop briefly pauses FX/clear/particle motion for juicy impact
+    if (this.hitStopTimer > 0) {
+      this.hitStopTimer = Math.max(0, this.hitStopTimer - dt);
+      return;
+    }
+
+    if (this.shakeTimer > 0) {
+      this.shakeTimer = Math.max(0, this.shakeTimer - dt);
+    }
+
     for (let i = 0; i < 64; i++) {
       if (this.settleTimers[i] > 0) {
         this.settleTimers[i] = Math.max(0, this.settleTimers[i] - dt);
       }
     }
 
-    // Cascading line-clear sweep pool (~150ms total)
     const { boardRect, boardPad, cellSize, step } = this.layout;
     for (let i = 0; i < 64; i++) {
       const c = this.clearPool[i];
@@ -969,7 +1041,7 @@ export class PrismaCanvasView {
         c.sparksSpawned = true;
         const cx = boardRect.x + boardPad + c.col * step + cellSize * 0.5;
         const cy = boardRect.y + boardPad + c.row * step + cellSize * 0.5;
-        this.spawnParticle(cx, cy, c.colorHex, 2);
+        this.spawnParticle(cx, cy, c.colorHex, c.hasGem ? 4 : 2);
       }
       c.elapsed += dt;
       if (c.elapsed >= c.duration) {
@@ -977,7 +1049,6 @@ export class PrismaCanvasView {
       }
     }
 
-    // Pooled particles (zero allocation)
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const p = this.particlePool[i];
       if (!p.active) continue;
@@ -991,7 +1062,6 @@ export class PrismaCanvasView {
       p.y += p.vy * dt;
     }
 
-    // Pooled floating callouts
     for (let i = 0; i < MAX_CALLOUTS; i++) {
       const ft = this.calloutPool[i];
       if (!ft.active) continue;
@@ -1009,17 +1079,12 @@ export class PrismaCanvasView {
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-    // Solid opaque fill (zero alpha compositing overhead with { alpha: false })
-    ctx.fillStyle = this.theme.bg;
+    ctx.fillStyle = this.currentBgFill;
     ctx.fillRect(0, 0, this.layout.width, this.layout.height);
 
-    let shakeX = 0;
-    let shakeY = 0;
     if (this.shakeTimer > 0 && this.shakeDuration > 0) {
       const amp = this.shakeMagnitude * (this.shakeTimer / this.shakeDuration);
-      shakeX = (Math.random() - 0.5) * 2 * amp;
-      shakeY = (Math.random() - 0.5) * 2 * amp;
-      ctx.translate(shakeX, shakeY);
+      ctx.translate((Math.random() - 0.5) * 2 * amp, (Math.random() - 0.5) * 2 * amp);
     }
 
     this.drawBoard(ctx);
@@ -1033,10 +1098,8 @@ export class PrismaCanvasView {
     const originX = boardRect.x + boardPad;
     const originY = boardRect.y + boardPad;
 
-    // 1 single drawImage for entire board frame + all 64 recessed empty cells!
     ctx.drawImage(this.sprites.boardSurface, boardRect.x, boardRect.y, boardRect.w, boardRect.h);
 
-    // Populate line-clear highlight lookup bitmasks
     this.clearRowMask.fill(0);
     this.clearColMask.fill(0);
     const drag = this.drag;
@@ -1054,16 +1117,51 @@ export class PrismaCanvasView {
       }
     }
 
-    // Placed blocks (drawImage ONLY!)
     const gridSprites = this.sprites.gridBlocks;
+    const gemSprites = this.sprites.gemGridBlocks;
+    const flashSprite = this.sprites.flashBlock;
+    const stoneSprite = this.sprites.stoneBlock;
     const board = this.state.board;
+    const gems = this.state.gems;
+    const previewColor = drag && drag.hoverValid ? drag.piece.color : null;
+    const pulseWave = hasLineHighlight ? 0.5 + 0.5 * Math.sin(this.elapsed * 14) : 0;
+
+    // Placed blocks with Color-Match preview & Game Over bottom-to-top stone cascade
     for (let r = 0; r < GRID_SIZE; r++) {
       const row = board[r];
+      const gemRow = gems[r];
       const y = originY + r * step;
+      const rowWillClear = hasLineHighlight && this.clearRowMask[r] === 1;
+
+      const rowCascadeThreshold = (GRID_SIZE - 1 - r) * GAMEOVER_CASCADE_ROW_STEP;
+      const rowPetrified =
+        this.gameOverCascadeActive && this.gameOverCascadeElapsed >= rowCascadeThreshold;
+      const rowPopAge = rowPetrified
+        ? this.gameOverCascadeElapsed - rowCascadeThreshold
+        : 1;
+
       for (let c = 0; c < GRID_SIZE; c++) {
         const colorId = row[c];
         if (colorId === null) continue;
         const x = originX + c * step;
+        const hasGem = Boolean(gemRow?.[c]);
+
+        if (rowPetrified) {
+          if (rowPopAge < 0.04) {
+            const s = 1 + (1 - rowPopAge / 0.04) * 0.06;
+            const sz = cellSize * s;
+            const off = (cellSize - sz) * 0.5;
+            ctx.drawImage(stoneSprite, x + off, y + off, sz, sz);
+          } else {
+            ctx.drawImage(stoneSprite, x, y, cellSize, cellSize);
+          }
+          continue;
+        }
+
+        const willClear = rowWillClear || (hasLineHighlight && this.clearColMask[c] === 1);
+        const drawColor = willClear && previewColor !== null ? previewColor : colorId;
+        const sprite = hasGem ? gemSprites[drawColor] : gridSprites[drawColor];
+
         const idx = r * GRID_SIZE + c;
         const settle = this.settleTimers[idx];
         if (settle > 0) {
@@ -1071,46 +1169,51 @@ export class PrismaCanvasView {
           const s = 1 + t * 0.06;
           const sz = cellSize * s;
           const off = (cellSize - sz) * 0.5;
-          ctx.drawImage(gridSprites[colorId], x + off, y + off, sz, sz);
+          ctx.drawImage(sprite, x + off, y + off, sz, sz);
         } else {
-          ctx.drawImage(gridSprites[colorId], x, y, cellSize, cellSize);
+          ctx.drawImage(sprite, x, y, cellSize, cellSize);
+        }
+
+        // Subtle brightness pulse sheen on Color-Matched blocks
+        if (willClear) {
+          ctx.globalAlpha = 0.12 + pulseWave * 0.18;
+          ctx.drawImage(flashSprite, x, y, cellSize, cellSize);
+          ctx.globalAlpha = 1;
         }
       }
     }
 
-    // Cascading line-clear / Zen / Pulse sweep animations
-    const flashSprite = this.sprites.flashBlock;
+    // Cascading line-clear / Zen / Pulse / Second Chance sweep pool
     for (let i = 0; i < 64; i++) {
       const anim = this.clearPool[i];
       if (!anim.active) continue;
       const x = originX + anim.col * step;
       const y = originY + anim.row * step;
+      const sprite = anim.hasGem ? gemSprites[anim.color] : gridSprites[anim.color];
       if (anim.delay > 0) {
-        // Still waiting for cascade wave — show block solidly
-        ctx.drawImage(gridSprites[anim.color], x, y, cellSize, cellSize);
+        ctx.drawImage(sprite, x, y, cellSize, cellSize);
       } else if (anim.elapsed < CLEAR_FLASH_TIME) {
-        // Crisp white flash frame
         ctx.drawImage(flashSprite, x, y, cellSize, cellSize);
       } else {
-        // Rapid shrink out
-        const p = (anim.elapsed - CLEAR_FLASH_TIME) / Math.max(0.01, anim.duration - CLEAR_FLASH_TIME);
+        const p =
+          (anim.elapsed - CLEAR_FLASH_TIME) /
+          Math.max(0.01, anim.duration - CLEAR_FLASH_TIME);
         const scale = Math.max(0, 1 - p * p);
         const sz = cellSize * scale;
         const off = (cellSize - sz) * 0.5;
-        ctx.drawImage(gridSprites[anim.color], x + off, y + off, sz, sz);
+        ctx.drawImage(sprite, x + off, y + off, sz, sz);
       }
     }
 
-    // Pulsing line/column completion overlays (cached drawImage!)
+    // Line-completion border overlays on empty cells of completing rows/cols
     if (hasLineHighlight) {
-      const pulseAlpha = 0.58 + 0.42 * Math.sin(this.elapsed * 14);
-      ctx.globalAlpha = pulseAlpha;
+      ctx.globalAlpha = 0.45 + 0.45 * pulseWave;
       const hlSprite = this.sprites.lineHighlightCell;
       for (let r = 0; r < GRID_SIZE; r++) {
         const y = originY + r * step;
         const rowHit = this.clearRowMask[r] === 1;
         for (let c = 0; c < GRID_SIZE; c++) {
-          if (rowHit || this.clearColMask[c] === 1) {
+          if (board[r][c] === null && (rowHit || this.clearColMask[c] === 1)) {
             ctx.drawImage(hlSprite, originX + c * step, y, cellSize, cellSize);
           }
         }
@@ -1140,7 +1243,7 @@ export class PrismaCanvasView {
       ctx.globalAlpha = 1;
     }
 
-    // Magnetic Smart Ghost Preview (single drawImage per cell!)
+    // Magnetic Smart Ghost Preview
     if (drag && drag.hoverValid && drag.ghostInitialized) {
       const ghostSprite = this.sprites.ghostBlocks[drag.piece.color];
       const cells = drag.piece.cells;
@@ -1161,7 +1264,6 @@ export class PrismaCanvasView {
     alpha: number,
     spinAngle: number,
   ): void {
-    // Clamp only if piece exceeds its proportional slot bounds
     const maxW = rect.w - 10;
     const maxH = rect.h - 10;
     const rawStep = baseBlockSize + baseGap;
@@ -1177,7 +1279,10 @@ export class PrismaCanvasView {
     const cx = rect.x + rect.w * 0.5;
     const cy = rect.y + rect.h * 0.5;
 
-    const sprite = this.sprites.trayBlocks[piece.color];
+    const baseSprite = this.sprites.trayBlocks[piece.color];
+    const gemSprite = this.sprites.gemTrayBlocks[piece.color];
+    const gemR = piece.gemCell ? piece.gemCell[0] : -1;
+    const gemC = piece.gemCell ? piece.gemCell[1] : -1;
     const cells = piece.cells;
 
     if (alpha !== 1) ctx.globalAlpha = alpha;
@@ -1188,14 +1293,20 @@ export class PrismaCanvasView {
       const sx = -totalW * 0.5;
       const sy = -totalH * 0.5;
       for (let i = 0; i < cells.length; i++) {
-        ctx.drawImage(sprite, sx + cells[i][1] * drawStep, sy + cells[i][0] * drawStep, drawSize, drawSize);
+        const r = cells[i][0];
+        const c = cells[i][1];
+        const sprite = r === gemR && c === gemC ? gemSprite : baseSprite;
+        ctx.drawImage(sprite, sx + c * drawStep, sy + r * drawStep, drawSize, drawSize);
       }
       ctx.restore();
     } else {
       const sx = cx - totalW * 0.5;
       const sy = cy - totalH * 0.5;
       for (let i = 0; i < cells.length; i++) {
-        ctx.drawImage(sprite, sx + cells[i][1] * drawStep, sy + cells[i][0] * drawStep, drawSize, drawSize);
+        const r = cells[i][0];
+        const c = cells[i][1];
+        const sprite = r === gemR && c === gemC ? gemSprite : baseSprite;
+        ctx.drawImage(sprite, sx + c * drawStep, sy + r * drawStep, drawSize, drawSize);
       }
     }
     if (alpha !== 1) ctx.globalAlpha = 1;
@@ -1205,13 +1316,11 @@ export class PrismaCanvasView {
     const { dockRect, traySlots, holdRect, holdContentRect, trayCellSize, trayCellGap } = this.layout;
     const rotateArmed = this.activePower === 'rotate';
 
-    // 1 single drawImage for dock container, divider, and RESERVA card
     ctx.drawImage(this.sprites.dockSurface, dockRect.x, dockRect.y, dockRect.w, dockRect.h);
 
     const drag = this.drag;
     const tray = this.state.tray;
 
-    // 3 Tray pieces
     for (let i = 0; i < 3; i++) {
       const slot = traySlots[i];
       const piece = tray[i];
@@ -1245,7 +1354,6 @@ export class PrismaCanvasView {
       }
     }
 
-    // RESERVA (Hold) slot border & dynamic status
     const hoveringHold = Boolean(drag && drag.hoverHold);
     const holdBlocked = this.state.holdUsedThisRound && drag?.source.kind === 'tray';
 
@@ -1273,7 +1381,6 @@ export class PrismaCanvasView {
       if (!this.state.hold) ctx.setLineDash([]);
     }
 
-    // Hold label
     ctx.font = '700 8.5px Outfit, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
@@ -1284,7 +1391,6 @@ export class PrismaCanvasView {
       : this.theme.textMuted;
     ctx.fillText('RESERVA', holdRect.x + holdRect.w * 0.5, holdRect.y + 4);
 
-    // Hold piece or empty "+"
     const isHoldDragged = drag?.source.kind === 'hold';
     if (this.state.hold && !isHoldDragged) {
       const spin =
@@ -1323,7 +1429,6 @@ export class PrismaCanvasView {
       ctx.globalAlpha = 1;
     }
 
-    // Hold footer state badge
     ctx.font = '600 8px Outfit, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
@@ -1338,7 +1443,6 @@ export class PrismaCanvasView {
   }
 
   private drawParticlesAndCallouts(ctx: CanvasRenderingContext2D): void {
-    // Pooled particles drawn strictly with fillRect (zero save/restore, zero paths!)
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const p = this.particlePool[i];
       if (!p.active) continue;
@@ -1350,7 +1454,6 @@ export class PrismaCanvasView {
     }
     ctx.globalAlpha = 1;
 
-    // Pooled floating callouts
     const strokeColor = this.theme.isDark ? 'rgba(8, 11, 16, 0.88)' : 'rgba(255, 255, 255, 0.94)';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -1360,8 +1463,9 @@ export class PrismaCanvasView {
       if (!ft.active) continue;
       const progress = 1 - ft.life / ft.maxLife;
       const alpha = progress < 0.65 ? 1 : Math.max(0, (1 - progress) / 0.35);
+      const scale = elasticPopScale(progress);
       ctx.globalAlpha = alpha;
-      ctx.font = `800 ${ft.fontSize}px Outfit, system-ui, sans-serif`;
+      ctx.font = `800 ${Math.round(ft.fontSize * scale)}px Outfit, system-ui, sans-serif`;
       ctx.strokeStyle = strokeColor;
       ctx.strokeText(ft.text, ft.x, ft.y);
       ctx.fillStyle = ft.color;
@@ -1382,20 +1486,20 @@ export class PrismaCanvasView {
     const pieceW = drag.piece.cols * step - gap;
     const pieceH = drag.piece.rows * step - gap;
 
-    // 1:1 instant follow at pointerX, pointerY + touch offset
     const startX = drag.pointerX - pieceW * 0.5;
     const startY = drag.pointerY + drag.offsetY - pieceH * 0.5;
 
-    const sprite = this.sprites.gridBlocks[drag.piece.color];
+    const baseSprite = this.sprites.gridBlocks[drag.piece.color];
+    const gemSprite = this.sprites.gemGridBlocks[drag.piece.color];
+    const gemR = drag.piece.gemCell ? drag.piece.gemCell[0] : -1;
+    const gemC = drag.piece.gemCell ? drag.piece.gemCell[1] : -1;
     const cells = drag.piece.cells;
+
     for (let i = 0; i < cells.length; i++) {
-      ctx.drawImage(
-        sprite,
-        startX + cells[i][1] * step,
-        startY + cells[i][0] * step,
-        blockSize,
-        blockSize,
-      );
+      const r = cells[i][0];
+      const c = cells[i][1];
+      const sprite = r === gemR && c === gemC ? gemSprite : baseSprite;
+      ctx.drawImage(sprite, startX + c * step, startY + r * step, blockSize, blockSize);
     }
   }
 }
