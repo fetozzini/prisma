@@ -1,22 +1,35 @@
-// Pre-warmed low-latency procedural Web Audio synthesizer (zero external files)
+// Zero-latency AudioBuffer player backed by pre-generated 16-bit 44.1kHz PCM WAV files in public/sfx/
 
-const CLEAR_CHORD_BASE_HZ = [
-  261.63, // C4
-  329.63, // E4
-  392.0,  // G4
-  523.25, // C5
-  659.25, // E5
-];
+const SFX_NAMES = [
+  'pickup',
+  'place',
+  'invalid',
+  'clear_1',
+  'clear_2',
+  'clear_3',
+  'clear_4',
+  'gem',
+  'power',
+  'record',
+  'gameover',
+] as const;
+
+type SfxName = (typeof SFX_NAMES)[number];
 
 export class SoundEngine {
   private ctx: AudioContext | null = null;
-  private masterFilter: BiquadFilterNode | null = null;
   private masterGain: GainNode | null = null;
+  private rawBuffers = new Map<SfxName, ArrayBuffer>();
+  private decodedBuffers = new Map<SfxName, AudioBuffer>();
+  private decodingPromise: Promise<void> | null = null;
   private enabled = true;
   private warmed = false;
 
   constructor(initialEnabled = true) {
     this.enabled = initialEnabled;
+    if (typeof window !== 'undefined' && typeof fetch === 'function') {
+      void this.preloadAll();
+    }
   }
 
   setEnabled(enabled: boolean): void {
@@ -25,6 +38,52 @@ export class SoundEngine {
 
   isEnabled(): boolean {
     return this.enabled;
+  }
+
+  private getBaseUrl(): string {
+    const base = import.meta.env?.BASE_URL ?? './';
+    return base.endsWith('/') ? base : `${base}/`;
+  }
+
+  private async preloadAll(): Promise<void> {
+    const base = this.getBaseUrl();
+    await Promise.all(
+      SFX_NAMES.map(async (name) => {
+        try {
+          const res = await fetch(`${base}sfx/${name}.wav`);
+          if (!res.ok) return;
+          const ab = await res.arrayBuffer();
+          this.rawBuffers.set(name, ab);
+          if (this.ctx && !this.decodedBuffers.has(name)) {
+            const decoded = await this.ctx.decodeAudioData(ab.slice(0));
+            this.decodedBuffers.set(name, decoded);
+          }
+        } catch {
+          // Silent fallback if offline before cache populated
+        }
+      }),
+    );
+  }
+
+  private decodeLoadedBuffers(): void {
+    const ctx = this.ctx;
+    if (!ctx || this.decodingPromise) return;
+    const entries = Array.from(this.rawBuffers.entries()).filter(
+      ([name]) => !this.decodedBuffers.has(name),
+    );
+    if (entries.length === 0) return;
+    this.decodingPromise = Promise.all(
+      entries.map(async ([name, ab]) => {
+        try {
+          const decoded = await ctx.decodeAudioData(ab.slice(0));
+          this.decodedBuffers.set(name, decoded);
+        } catch {
+          // Ignore individual decode errors
+        }
+      }),
+    ).then(() => {
+      this.decodingPromise = null;
+    });
   }
 
   unlock(): void {
@@ -39,15 +98,8 @@ export class SoundEngine {
       } catch {
         this.ctx = new AudioCtx();
       }
-      this.masterFilter = this.ctx.createBiquadFilter();
-      this.masterFilter.type = 'lowpass';
-      this.masterFilter.frequency.value = 2200;
-      this.masterFilter.Q.value = 0.7;
-
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = 0.85;
-
-      this.masterFilter.connect(this.masterGain);
+      this.masterGain.gain.value = 0.9;
       this.masterGain.connect(this.ctx.destination);
     }
 
@@ -58,139 +110,158 @@ export class SoundEngine {
     if (!this.warmed && this.ctx) {
       this.warmed = true;
       try {
-        const buffer = this.ctx.createBuffer(1, 1, 22050);
-        const source = this.ctx.createBufferSource();
-        source.buffer = buffer;
-        source.connect(this.ctx.destination);
-        source.start(0);
+        const silent = this.ctx.createBuffer(1, 1, 22050);
+        const src = this.ctx.createBufferSource();
+        src.buffer = silent;
+        src.connect(this.ctx.destination);
+        src.start(0);
       } catch {
         // Ignore silent warm-up failures
       }
     }
+
+    this.decodeLoadedBuffers();
   }
 
-  private playTone(
-    freq: number,
-    delay: number,
-    duration: number,
-    volume: number,
-    type: OscillatorType = 'sine',
-    pitchEndFreq?: number,
-  ): void {
-    if (!this.enabled) return;
-    if (!this.ctx || !this.masterFilter) {
-      this.unlock();
-    }
+  private playBuffer(name: SfxName, rate = 1, volume = 1, delaySec = 0): boolean {
+    if (!this.enabled) return false;
+    if (!this.ctx || !this.masterGain) this.unlock();
     const ctx = this.ctx;
-    const target = this.masterFilter;
-    if (!ctx || !target || ctx.state !== 'running') return;
+    const master = this.masterGain;
+    if (!ctx || !master || ctx.state !== 'running') return false;
 
-    const now = ctx.currentTime + delay;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, now);
-    if (pitchEndFreq !== undefined && pitchEndFreq > 0) {
-      osc.frequency.exponentialRampToValueAtTime(pitchEndFreq, now + duration);
+    const buffer = this.decodedBuffers.get(name);
+    if (!buffer) {
+      this.decodeLoadedBuffers();
+      return false;
     }
 
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.value = rate;
+
+    const gain = ctx.createGain();
+    gain.gain.value = volume;
+
+    src.connect(gain);
+    gain.connect(master);
+    src.onended = () => {
+      src.disconnect();
+      gain.disconnect();
+    };
+    src.start(ctx.currentTime + delaySec);
+    return true;
+  }
+
+  private playFallbackTone(freq: number, dur = 0.055, vol = 0.14): void {
+    if (!this.enabled || !this.ctx || !this.masterGain || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now);
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(volume, now + 0.003);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-
+    gain.gain.linearRampToValueAtTime(vol, now + 0.003);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
     osc.connect(gain);
-    gain.connect(target);
-
+    gain.connect(this.masterGain);
     osc.onended = () => {
       osc.disconnect();
       gain.disconnect();
     };
-
     osc.start(now);
-    osc.stop(now + duration + 0.008);
+    osc.stop(now + dur + 0.008);
   }
 
   playPickup(): void {
-    this.playTone(392.0, 0, 0.045, 0.14, 'triangle', 493.88);
+    const rate = 0.98 + Math.random() * 0.04;
+    if (!this.playBuffer('pickup', rate, 0.8)) {
+      this.playFallbackTone(440, 0.045, 0.1);
+    }
   }
 
   playPlace(): void {
-    this.playTone(230.0, 0, 0.055, 0.22, 'sine', 118.0);
+    // ±3% playbackRate variation so repeated drops never feel robotic
+    const rate = 0.97 + Math.random() * 0.06;
+    if (!this.playBuffer('place', rate, 0.92)) {
+      this.playFallbackTone(190, 0.055, 0.16);
+    }
   }
 
   playHold(): void {
-    this.playTone(329.63, 0, 0.065, 0.14, 'sine');
-    this.playTone(440.0, 0.04, 0.085, 0.12, 'triangle');
+    if (!this.playBuffer('pickup', 0.9, 0.72, 0)) {
+      this.playFallbackTone(349, 0.05, 0.1);
+      return;
+    }
+    this.playBuffer('pickup', 1.12, 0.72, 0.04);
   }
 
   playInvalid(): void {
-    this.playTone(180.0, 0, 0.075, 0.14, 'triangle', 142.0);
-    this.playTone(145.0, 0.05, 0.09, 0.12, 'triangle', 120.0);
+    const rate = 0.98 + Math.random() * 0.04;
+    if (!this.playBuffer('invalid', rate, 0.85)) {
+      this.playFallbackTone(150, 0.08, 0.12);
+    }
   }
 
   playClear(linesCleared: number, combo: number): void {
-    // Shift musical scale up +1 semitone per combo level
-    const semitones = Math.min(14, Math.max(0, combo - 1));
-    const transpose = Math.pow(2, semitones / 12);
-    const noteCount = Math.min(CLEAR_CHORD_BASE_HZ.length, Math.max(2, linesCleared + 1));
-
-    for (let i = 0; i < noteCount; i++) {
-      const hz = CLEAR_CHORD_BASE_HZ[i] * transpose;
-      this.playTone(hz, i * 0.038, 0.19, 0.16, i === noteCount - 1 ? 'triangle' : 'sine');
-    }
-    if (linesCleared >= 3 || combo >= 4) {
-      this.playTone(CLEAR_CHORD_BASE_HZ[4] * transpose * 1.189, noteCount * 0.036, 0.24, 0.12, 'triangle');
+    const tier = Math.min(4, Math.max(1, linesCleared)) as 1 | 2 | 3 | 4;
+    const key = `clear_${tier}` as SfxName;
+    const semitones = Math.min(10, Math.max(0, combo - 1));
+    const rate = Math.pow(2, semitones / 12);
+    if (!this.playBuffer(key, rate, 0.95)) {
+      this.playFallbackTone(523.25 * rate, 0.12, 0.14);
     }
   }
 
   playGemCollect(): void {
-    this.playTone(880.0, 0, 0.1, 0.11, 'sine', 1046.5);
-    this.playTone(1174.66, 0.038, 0.12, 0.11, 'triangle');
-    this.playTone(1567.98, 0.076, 0.19, 0.12, 'sine');
-  }
-
-  playSecondChance(): void {
-    this.playTone(130.81, 0, 0.26, 0.24, 'sine', 261.63);
-    this.playTone(329.63, 0.06, 0.2, 0.15, 'triangle');
-    this.playTone(392.0, 0.12, 0.22, 0.15, 'triangle');
-    this.playTone(523.25, 0.18, 0.3, 0.17, 'sine');
-  }
-
-  playDailyComplete(): void {
-    this.playTone(523.25, 0, 0.14, 0.15, 'sine');
-    this.playTone(659.25, 0.08, 0.14, 0.15, 'sine');
-    this.playTone(783.99, 0.16, 0.16, 0.16, 'triangle');
-    this.playTone(1046.5, 0.24, 0.34, 0.18, 'triangle');
-  }
-
-  playGameOverCascade(): void {
-    const steps = [320, 270, 225, 185, 150];
-    for (let i = 0; i < steps.length; i++) {
-      this.playTone(steps[i], i * 0.065, 0.09, 0.11, 'triangle', steps[i] * 0.85);
+    const rate = 0.98 + Math.random() * 0.05;
+    if (!this.playBuffer('gem', rate, 0.88)) {
+      this.playFallbackTone(1318.5, 0.1, 0.12);
     }
   }
 
   playPowerReady(): void {
-    this.playTone(523.25, 0, 0.12, 0.13, 'sine');
-    this.playTone(659.25, 0.05, 0.13, 0.13, 'sine');
-    this.playTone(783.99, 0.1, 0.2, 0.15, 'triangle');
+    this.playBuffer('power', 1.16, 0.65);
   }
 
   playRotate(): void {
-    this.playTone(440.0, 0, 0.06, 0.14, 'triangle', 587.33);
+    if (!this.playBuffer('power', 1.08, 0.82)) {
+      this.playFallbackTone(520, 0.06, 0.12);
+    }
   }
 
   playPulse(): void {
-    this.playTone(190.0, 0, 0.19, 0.24, 'sine', 68.0);
-    this.playTone(523.25, 0.025, 0.16, 0.12, 'triangle', 783.99);
+    if (!this.playBuffer('power', 0.95, 0.95)) {
+      this.playFallbackTone(240, 0.14, 0.18);
+    }
+  }
+
+  playSecondChance(): void {
+    if (!this.playBuffer('power', 1.0, 1.0)) {
+      this.playFallbackTone(330, 0.18, 0.18);
+    }
+  }
+
+  playNewRecord(): void {
+    if (!this.playBuffer('record', 1.0, 0.9)) {
+      this.playFallbackTone(784, 0.14, 0.14);
+    }
+  }
+
+  playDailyComplete(): void {
+    if (!this.playBuffer('record', 1.06, 0.95)) {
+      this.playFallbackTone(880, 0.16, 0.15);
+    }
   }
 
   playZenRelief(): void {
-    this.playTone(261.63, 0, 0.22, 0.12, 'sine');
-    this.playTone(329.63, 0.065, 0.22, 0.12, 'sine');
-    this.playTone(392.0, 0.13, 0.24, 0.13, 'sine');
-    this.playTone(523.25, 0.2, 0.3, 0.12, 'triangle');
+    this.playBuffer('clear_2', 0.88, 0.82);
+  }
+
+  playGameOverCascade(): void {
+    if (!this.playBuffer('gameover', 1.0, 0.9)) {
+      this.playFallbackTone(220, 0.18, 0.12);
+    }
   }
 
   playGameOver(): void {

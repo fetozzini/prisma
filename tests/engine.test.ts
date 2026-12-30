@@ -6,6 +6,8 @@ import {
   createInitialGameState,
   holdTrayPiece,
   placePiece,
+  PULSE_ENERGY_COST,
+  ROTATE_ENERGY_COST,
   usePulsePower,
   useRotatePower,
   useSecondChance,
@@ -13,6 +15,8 @@ import {
 import {
   findMagneticPlacement,
   generateFairTray,
+  getShapeWeightForDirector,
+  maxSolvableInSequence,
   pieceFitsAnywhere,
   previewPlacement,
 } from '../src/game/rng';
@@ -311,7 +315,9 @@ describe('Energy powers (Rotate & Pulse 3x3)', () => {
 
     const asymRes = useRotatePower(state, { kind: 'tray', index: 1 }, seededRng(22));
     expect(asymRes.rotated).toBe(true);
-    expect(asymRes.state.energy).toBe(0);
+    expect(ROTATE_ENERGY_COST).toBe(50);
+    expect(PULSE_ENERGY_COST).toBe(100);
+    expect(asymRes.state.energy).toBe(50);
     expect(asymRes.state.tray[1]?.rows).toBe(4);
     expect(asymRes.state.tray[1]?.cols).toBe(1);
   });
@@ -414,6 +420,7 @@ describe('localStorage serialization round-trip and v1 migration', () => {
       activeMode: 'classic',
       theme: 'obsidian',
       soundEnabled: false,
+      vibrationEnabled: false,
       unlockedThemes: [...INITIAL_UNLOCKED_THEMES, 'obsidian'],
       bestScores: { classic: 2500, zen: 900, daily: 400 },
       sessions: {
@@ -439,6 +446,7 @@ describe('localStorage serialization round-trip and v1 migration', () => {
     const restored = deserializePersistedData(serializePersistedData(data), '2026-12-27');
     expect(restored.theme).toBe('obsidian');
     expect(restored.soundEnabled).toBe(false);
+    expect(restored.vibrationEnabled).toBe(false);
     expect(restored.bestScores.classic).toBe(2500);
     expect(restored.sessions.classic.board[2][3]).toBe(5);
     expect(restored.sessions.classic.gems[2][3]).toBe(true);
@@ -477,6 +485,7 @@ describe('localStorage serialization round-trip and v1 migration', () => {
 
     const migrated = deserializePersistedData(legacyRaw, '2026-12-27');
     expect(migrated.theme).toBe('wood');
+    expect(migrated.vibrationEnabled).toBe(true);
     expect(migrated.sessions.classic.board[4][4]).toBe(2);
     expect(migrated.sessions.classic.score).toBe(320);
     expect(migrated.sessions.classic.gems[4][4]).toBe(false);
@@ -498,7 +507,7 @@ describe('Crystal gem bonus blocks', () => {
     expect(rotated.piece.gemCell).toEqual([2, 0]); // bottom cell of 3x1 vertical
   });
 
-  it('awards +50 points and +35% energy when clearing a line containing a gem', () => {
+  it('awards +50 points and rebalanced +25% energy when clearing a line containing a gem', () => {
     const board = createEmptyBoard();
     for (let c = 0; c < GRID_SIZE - 1; c++) {
       board[0][c] = 1;
@@ -518,8 +527,8 @@ describe('Crystal gem bonus blocks', () => {
     expect(res.callouts).toContain('CRISTAL! +50');
     // 2 (place) + 15*1 (line) + 500 (all clear) + 50 (gem) = 567
     expect(res.pointsEarned).toBe(567);
-    // 22 (line) + 35 (gem) = 57 energy
-    expect(res.state.energy).toBe(57);
+    // 12 (line) + 25 (gem) = 37 energy
+    expect(res.state.energy).toBe(37);
     expect(res.state.gems[0][7]).toBe(false);
   });
 });
@@ -626,6 +635,67 @@ describe('Merit theme unlocks', () => {
     expect(u2).toEqual(['arctic']);
   });
 });
+
+describe('Lookahead Sequence Solver & Difficulty Director', () => {
+  it('guarantees all 3 pieces are sequentially solvable when board is <60% full', () => {
+    const board = createEmptyBoard();
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < GRID_SIZE; c++) {
+        if ((r + c) % 2 === 0) board[r][c] = 1; // 16/64 = 25% full
+      }
+    }
+    const rng = seededRng(314);
+    for (let trial = 0; trial < 10; trial++) {
+      const tray = generateFairTray(board, rng, false, { mode: 'classic', score: 200 });
+      const shapes = tray.map((p) => getShapeById(p.shapeId)!);
+      expect(maxSolvableInSequence(board, shapes)).toBe(3);
+    }
+  });
+
+  it('guarantees at least 2 pieces solvable sequentially when board is >=60% full', () => {
+    const board = createEmptyBoard();
+    // Fill 40/64 cells = 62.5% full leaving clean pockets on bottom rows
+    for (let r = 0; r < 5; r++) {
+      for (let c = 0; c < GRID_SIZE; c++) board[r][c] = 2;
+    }
+    // Poke a couple holes so rows 0..4 aren't trivially full on start
+    board[0][0] = null;
+    board[1][3] = null;
+    board[2][6] = null;
+    // Now 37 filled; fill 3 more on row 5 -> 40/64 = 62.5%
+    board[5][0] = 3;
+    board[5][1] = 3;
+    board[5][2] = 3;
+
+    const rng = seededRng(628);
+    for (let trial = 0; trial < 8; trial++) {
+      const tray = generateFairTray(board, rng, false, { mode: 'classic', score: 1500 });
+      const shapes = tray.map((p) => getShapeById(p.shapeId)!);
+      expect(maxSolvableInSequence(board, shapes)).toBeGreaterThanOrEqual(2);
+    }
+  });
+
+  it('scales Classic shape weights progressively across 0-1000, 1000-3500, and 3500+ pts', () => {
+    const sq2 = getShapeById('sq_2x2')!;
+    const sq3 = getShapeById('sq_3x3')!;
+    const dot = getShapeById('dot_1')!;
+
+    const wLowCompact = getShapeWeightForDirector(sq2, { mode: 'classic', score: 200 });
+    const wHighCompact = getShapeWeightForDirector(sq2, { mode: 'classic', score: 4000 });
+    expect(wLowCompact).toBeGreaterThan(wHighCompact);
+
+    const wLowHeavy = getShapeWeightForDirector(sq3, { mode: 'classic', score: 200 });
+    const wMidHeavy = getShapeWeightForDirector(sq3, { mode: 'classic', score: 2000 });
+    const wHighHeavy = getShapeWeightForDirector(sq3, { mode: 'classic', score: 4000 });
+    expect(wMidHeavy).toBeGreaterThan(wLowHeavy);
+    expect(wHighHeavy).toBeGreaterThan(wMidHeavy);
+
+    const wDotLow = getShapeWeightForDirector(dot, { mode: 'classic', score: 200 });
+    const wDotHigh = getShapeWeightForDirector(dot, { mode: 'classic', score: 4000 });
+    expect(wDotLow).toBeGreaterThan(wDotHigh);
+  });
+});
+
 
 describe('findMagneticPlacement', () => {
   it('snaps directly to the primary valid cell without magnetization', () => {

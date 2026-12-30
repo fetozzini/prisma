@@ -59,11 +59,11 @@ export default defineConfig({
         ],
       },
       workbox: {
-        cacheId: 'prisma-pwa-v1',
+        cacheId: 'prisma-pwa-v2',
         cleanupOutdatedCaches: true,
         clientsClaim: true,
         skipWaiting: true,
-        globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest}'],
+        globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest,wav}'],
       },
     }),
   ],

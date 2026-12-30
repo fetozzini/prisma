@@ -37,6 +37,7 @@ export interface PersistedData {
   activeMode: GameMode;
   theme: ThemeId;
   soundEnabled: boolean;
+  vibrationEnabled: boolean;
   unlockedThemes: ThemeId[];
   bestScores: Record<GameMode, number>;
   sessions: Record<GameMode, GameState>;
@@ -212,6 +213,7 @@ export function createDefaultPersistedData(todayKey: string = getTodayDateKey())
     activeMode: 'classic',
     theme: 'neon',
     soundEnabled: true,
+    vibrationEnabled: true,
     unlockedThemes: [...INITIAL_UNLOCKED_THEMES],
     bestScores: {
       classic: 0,
@@ -336,6 +338,8 @@ export function deserializePersistedData(
       themeCandidate && unlockedSet.has(themeCandidate) ? themeCandidate : 'neon';
 
     const soundEnabled = typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true;
+    const vibrationEnabled =
+      typeof parsed.vibrationEnabled === 'boolean' ? parsed.vibrationEnabled : true;
 
     const classicSession = sanitizeSession(parsed.sessions?.classic, 'classic', todayKey);
     const zenSession = sanitizeSession(parsed.sessions?.zen, 'zen', todayKey);
@@ -379,6 +383,7 @@ export function deserializePersistedData(
       activeMode,
       theme,
       soundEnabled,
+      vibrationEnabled,
       unlockedThemes,
       bestScores,
       sessions: {

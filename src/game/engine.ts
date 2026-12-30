@@ -22,6 +22,9 @@ import {
   type SecondChanceResult,
 } from './types';
 
+export const ROTATE_ENERGY_COST = 50;
+export const PULSE_ENERGY_COST = 100;
+
 export function createEmptyBoard(): (ColorId | null)[][] {
   return Array.from({ length: GRID_SIZE }, () =>
     Array.from({ length: GRID_SIZE }, () => null),
@@ -62,7 +65,7 @@ export function createInitialGameState(
   return {
     board,
     gems: createEmptyGems(),
-    tray: generateFairTray(board, rng, false),
+    tray: generateFairTray(board, rng, false, { mode, score: 0 }),
     hold: null,
     holdUsedThisRound: false,
     score: 0,
@@ -338,7 +341,7 @@ export function useSecondChance(
   if (!hasAnyValidMove(candidate)) {
     candidate = {
       ...candidate,
-      tray: generateFairTray(board, rng, false),
+      tray: generateFairTray(board, rng, false, { mode: state.mode, score: state.score }),
       holdUsedThisRound: false,
     };
   }
@@ -480,14 +483,14 @@ export function placePiece(
       pointsEarned += 500;
     }
 
-    nextEnergy = Math.min(
-      100,
-      state.energy + linesCleared * 22 + (linesCleared > 1 ? (linesCleared - 1) * 6 : 0),
-    );
+    const baseLineEnergy = linesCleared * 12;
+    const multiLineEnergy = linesCleared > 1 ? (linesCleared - 1) * 4 : 0;
+    const comboEnergy = nextCombo > 1 ? Math.min(8, (nextCombo - 1) * 2) : 0;
+    nextEnergy = Math.min(100, state.energy + baseLineEnergy + multiLineEnergy + comboEnergy);
 
     if (gemsCleared > 0) {
       pointsEarned += gemsCleared * 50;
-      nextEnergy = Math.min(100, nextEnergy + gemsCleared * 35);
+      nextEnergy = Math.min(100, nextEnergy + gemsCleared * 25);
     }
 
     const multiLabel = getMultiClearLabel(linesCleared);
@@ -507,7 +510,9 @@ export function placePiece(
     nextComboMovesLeft = 0;
   }
 
-  const powerJustBecameReady = state.energy < 100 && nextEnergy >= 100;
+  const powerJustBecameReady =
+    (state.energy < ROTATE_ENERGY_COST && nextEnergy >= ROTATE_ENERGY_COST) ||
+    (state.energy < PULSE_ENERGY_COST && nextEnergy >= PULSE_ENERGY_COST);
 
   let nextDailyObjective: DailyObjective | undefined = state.dailyObjective;
   let dailyJustCompleted = false;
@@ -529,6 +534,7 @@ export function placePiece(
     }
   }
 
+  const nextScore = state.score + pointsEarned;
   const deal = createDealRng(state, rng);
   let roundRefilled = false;
   let finalTray = nextTray;
@@ -538,7 +544,10 @@ export function placePiece(
   if (nextStatus === 'playing' && finalTray.every((p) => p === null)) {
     nextRoundCount = state.roundCount + 1;
     const spawnGem = nextRoundCount >= state.nextGemRound;
-    finalTray = generateFairTray(board, deal.rng, spawnGem);
+    finalTray = generateFairTray(board, deal.rng, spawnGem, {
+      mode: state.mode,
+      score: nextScore,
+    });
     if (spawnGem) {
       nextGemRound = scheduleNextGemRound(state, nextRoundCount, deal.rng);
     }
@@ -649,7 +658,10 @@ export function holdTrayPiece(
     if (nextTray.every((p) => p === null)) {
       nextRoundCount = state.roundCount + 1;
       const spawnGem = nextRoundCount >= state.nextGemRound;
-      nextTray = generateFairTray(state.board, deal.rng, spawnGem);
+      nextTray = generateFairTray(state.board, deal.rng, spawnGem, {
+        mode: state.mode,
+        score: state.score,
+      });
       if (spawnGem) {
         nextGemRound = scheduleNextGemRound(state, nextRoundCount, deal.rng);
       }
@@ -697,7 +709,7 @@ export function useRotatePower(
       callouts: [],
     };
   }
-  if (state.energy < 100) {
+  if (state.energy < ROTATE_ENERGY_COST) {
     return {
       state,
       rotated: false,
@@ -744,7 +756,7 @@ export function useRotatePower(
     ...state,
     tray: nextTray,
     hold: nextHold,
-    energy: 0,
+    energy: Math.max(0, state.energy - ROTATE_ENERGY_COST),
   };
 
   const resolved = resolvePostActionState(preResolve, rng);

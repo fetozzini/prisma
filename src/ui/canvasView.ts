@@ -1,5 +1,5 @@
 import { getPulseArea } from '../game/engine';
-import { findMagneticPlacement, previewPlacement } from '../game/rng';
+import { findMagneticPlacement, pieceFitsAnywhere, previewPlacement } from '../game/rng';
 import { lerpRgbCss, parseHexRgb, type RgbTuple, type ThemePalette } from '../game/themes';
 import {
   GRID_SIZE,
@@ -42,6 +42,9 @@ interface DragState {
   isTouch: boolean;
   source: PieceSource;
   piece: Piece;
+  playable: boolean;
+  startX: number;
+  startY: number;
   pointerX: number;
   pointerY: number;
   offsetY: number;
@@ -60,6 +63,20 @@ interface DragState {
   ghostX: number;
   ghostY: number;
   ghostInitialized: boolean;
+}
+
+interface ReturnAnim {
+  active: boolean;
+  source: PieceSource;
+  piece: Piece;
+  startX: number;
+  startY: number;
+  startScale: number;
+  endX: number;
+  endY: number;
+  endScale: number;
+  elapsed: number;
+  duration: number;
 }
 
 interface Particle {
@@ -105,6 +122,9 @@ export interface CanvasCallbacks {
   onPlace: (source: PieceSource, row: number, col: number) => void;
   onHold: (trayIndex: number) => void;
   onInvalidDrop: () => void;
+  onBlockedPiece: () => void;
+  onCleanCancel: () => void;
+  onCancelPower: () => void;
   onRotateTarget: (target: PieceSource) => void;
   onPulseTarget: (row: number, col: number) => void;
 }
@@ -113,6 +133,8 @@ const MAX_PARTICLES = 60;
 const MAX_CALLOUTS = 8;
 const PICKUP_ANIM_DURATION = 0.07; // 70ms snappy elastic pickup pop
 const SETTLE_ANIM_DURATION = 0.05; // 50ms crisp placement settle
+const RETURN_ANIM_DURATION = 0.09; // 90ms elastic return to slot
+const SLOT_SHAKE_DURATION = 0.12; // 120ms lateral shake on blocked piece
 const CLEAR_CELL_DURATION = 0.085; // ~150ms cascading sweep with stagger
 const CLEAR_STAGGER_STEP = 0.009;
 const CLEAR_FLASH_TIME = 0.028;
@@ -159,6 +181,10 @@ function elasticPopScale(progress: number): number {
   return 1.0;
 }
 
+function slotIndexOf(source: PieceSource): number {
+  return source.kind === 'tray' ? source.index : 3;
+}
+
 export class PrismaCanvasView {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -176,6 +202,11 @@ export class PrismaCanvasView {
   private elapsed = 0;
   private boardVersion = 0;
 
+  // Instant playability flags per slot (updated strictly when state changes)
+  private trayPlayable: [boolean, boolean, boolean] = [true, true, true];
+  private holdPlayable = true;
+  private readonly slotShakeTimers = new Float32Array(4); // 0..2 tray, 3 hold
+
   // Cached combo background color interpolation
   private bgRgb: RgbTuple;
   private comboRgb: RgbTuple;
@@ -188,6 +219,7 @@ export class PrismaCanvasView {
   private roundSlotWeights: [number, number, number] = [3, 3, 3];
 
   private drag: DragState | null = null;
+  private readonly returnAnim: ReturnAnim;
   private pulseHoverCell: { row: number; col: number } | null = null;
 
   // Pre-allocated zero-GC object pools
@@ -202,7 +234,6 @@ export class PrismaCanvasView {
   private readonly clearRowMask = new Uint8Array(GRID_SIZE);
   private readonly clearColMask = new Uint8Array(GRID_SIZE);
 
-  // Micro hit-stop (25ms visual freeze on FX while drag stays 100% live!)
   private hitStopTimer = 0;
   private shakeTimer = 0;
   private shakeDuration = 0;
@@ -210,7 +241,6 @@ export class PrismaCanvasView {
   private holdPulseTimer = 0;
   private rotateSpinSlot: { source: PieceSource; progress: number } | null = null;
 
-  // Bottom-to-top Game Over petrification cascade
   private gameOverCascadeActive = false;
   private gameOverCascadeElapsed = 0;
 
@@ -233,6 +263,27 @@ export class PrismaCanvasView {
     this.bgRgb = parseHexRgb(initialTheme.bg);
     this.comboRgb = parseHexRgb(initialTheme.comboTint);
     this.currentBgFill = initialTheme.bg;
+
+    this.returnAnim = {
+      active: false,
+      source: { kind: 'tray', index: 0 },
+      piece: {
+        id: '',
+        shapeId: '',
+        cells: [],
+        rows: 1,
+        cols: 1,
+        color: 0,
+      },
+      startX: 0,
+      startY: 0,
+      startScale: 1,
+      endX: 0,
+      endY: 0,
+      endScale: 0.58,
+      elapsed: 0,
+      duration: RETURN_ANIM_DURATION,
+    };
 
     this.particlePool = Array.from({ length: MAX_PARTICLES }, () => ({
       active: false,
@@ -272,6 +323,7 @@ export class PrismaCanvasView {
       maxLife: 0.9,
     }));
 
+    this.syncPlayabilityFlags(initialState);
     this.syncRoundSlotWeights(initialState.tray);
     this.layout = this.computeLayout(360, 560);
     this.sprites = this.rebuildSprites();
@@ -280,9 +332,20 @@ export class PrismaCanvasView {
     this.startLoop();
   }
 
+  private syncPlayabilityFlags(state: GameState): void {
+    for (let i = 0; i < 3; i++) {
+      const p = state.tray[i];
+      this.trayPlayable[i] = p ? pieceFitsAnywhere(state.board, p.cells) : false;
+    }
+    this.holdPlayable = state.hold
+      ? pieceFitsAnywhere(state.board, state.hold.cells)
+      : false;
+  }
+
   setState(state: GameState): void {
     this.state = state;
     this.boardVersion++;
+    this.syncPlayabilityFlags(state);
     const weightsChanged = this.syncRoundSlotWeights(state.tray);
     if (weightsChanged) {
       this.layout = this.computeLayout(this.layout.width, this.layout.height);
@@ -297,6 +360,9 @@ export class PrismaCanvasView {
       } else {
         this.drag.lastMemoKey = '';
       }
+    }
+    if (this.returnAnim.active && state.status !== 'playing') {
+      this.returnAnim.active = false;
     }
   }
 
@@ -313,6 +379,7 @@ export class PrismaCanvasView {
     this.activePower = power;
     if (power !== null) {
       this.drag = null;
+      this.returnAnim.active = false;
     }
     this.pulseHoverCell = null;
     this.canvas.style.cursor =
@@ -323,6 +390,7 @@ export class PrismaCanvasView {
     this.gameOverCascadeActive = true;
     this.gameOverCascadeElapsed = 0;
     this.drag = null;
+    this.returnAnim.active = false;
   }
 
   clearGameOverCascade(): void {
@@ -418,7 +486,6 @@ export class PrismaCanvasView {
       this.spawnCallout(label, boardRect.x + boardRect.w * 0.5, y, color, fontSize);
     }
 
-    // Micro hit-stop (~25ms) + short screen-shake (3px–5px) on 2+ lines, Combo x3+, or Second Chance
     if ((kind === 'clear' && (linesCleared >= 2 || combo >= 3)) || isRevive) {
       this.hitStopTimer = 0.025;
       this.shakeMagnitude =
@@ -455,6 +522,50 @@ export class PrismaCanvasView {
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('pointercancel', this.onPointerCancel);
     window.removeEventListener('resize', this.onWindowResize);
+  }
+
+  private getSlotCenter(source: PieceSource): { x: number; y: number; scale: number } {
+    const rect =
+      source.kind === 'tray' ? this.layout.traySlots[source.index] : this.layout.holdContentRect;
+    return {
+      x: rect.x + rect.w * 0.5,
+      y: rect.y + rect.h * 0.5,
+      scale: source.kind === 'hold' ? this.layout.trayBlockScale * 0.9 : this.layout.trayBlockScale,
+    };
+  }
+
+  private triggerSlotShake(source: PieceSource): void {
+    this.slotShakeTimers[slotIndexOf(source)] = SLOT_SHAKE_DURATION;
+  }
+
+  private startReturnAnimation(drag: DragState): void {
+    const target = this.getSlotCenter(drag.source);
+    const anim = this.returnAnim;
+    anim.active = true;
+    anim.source = drag.source;
+    anim.piece = drag.piece;
+    anim.startX = drag.pointerX;
+    anim.startY = drag.pointerY + drag.offsetY;
+    anim.startScale = drag.visualScale;
+    anim.endX = target.x;
+    anim.endY = target.y;
+    anim.endScale = target.scale;
+    anim.elapsed = 0;
+    anim.duration = RETURN_ANIM_DURATION;
+  }
+
+  // Adaptive Touch Offset: ~76px at top/center, smoothly reducing to ~35px near bottom rows 6–7
+  private computeDynamicTouchOffset(pointerY: number, pieceRows: number): number {
+    const { boardRect, cellSize } = this.layout;
+    const highOffset = 76 + (pieceRows >= 4 ? 8 : 0);
+    const lowOffset = 35;
+    const yStart = boardRect.y + boardRect.h * 0.6;
+    const yEnd = boardRect.y + boardRect.h + cellSize * 0.85;
+    if (pointerY <= yStart) return -highOffset;
+    if (pointerY >= yEnd) return -lowOffset;
+    const t = (pointerY - yStart) / Math.max(1, yEnd - yStart);
+    const smooth = t * t * (3 - 2 * t);
+    return -Math.round(highOffset + (lowOffset - highOffset) * smooth);
   }
 
   private syncRoundSlotWeights(tray: (Piece | null)[]): boolean {
@@ -607,15 +718,16 @@ export class PrismaCanvasView {
   }
 
   private computeLayout(width: number, height: number): LayoutMetrics {
-    const dockH = Math.round(Math.max(114, Math.min(176, height * 0.235)));
-    const gapBetween = Math.max(8, Math.min(14, Math.round(height * 0.016)));
+    // Tighter dock & padding let the 8x8 grid grow even larger & more imposing
+    const dockH = Math.round(Math.max(104, Math.min(162, height * 0.215)));
+    const gapBetween = Math.max(6, Math.min(12, Math.round(height * 0.014)));
 
     const availW = width;
     const availBoardH = height - dockH - gapBetween - 2;
     const rawBoardSide = Math.max(220, Math.min(availW, availBoardH));
 
-    const cellGap = rawBoardSide >= 430 ? 3 : 2;
-    const boardPad = 4;
+    const cellGap = rawBoardSide >= 440 ? 3 : 2;
+    const boardPad = 3;
     const cellSize = Math.floor(
       (rawBoardSide - boardPad * 2 - cellGap * (GRID_SIZE - 1)) / GRID_SIZE,
     );
@@ -674,9 +786,9 @@ export class PrismaCanvasView {
     };
     const holdContentRect: Rect = {
       x: holdRect.x + 4,
-      y: holdRect.y + 15,
+      y: holdRect.y + 14,
       w: holdRect.w - 8,
-      h: holdRect.h - 29,
+      h: holdRect.h - 27,
     };
 
     const trayCellSize = Math.max(12, Math.round(cellSize * TRAY_REST_SCALE));
@@ -827,12 +939,17 @@ export class PrismaCanvasView {
     const px = e.clientX - this.canvasLeft;
     const py = e.clientY - this.canvasTop;
 
+    // Power modes: tapping outside valid target cancels cleanly without spending energy
     if (this.activePower === 'rotate') {
       const slot = this.hitTestSlot(px, py);
       if (slot) {
         const piece = slot.kind === 'tray' ? this.state.tray[slot.index] : this.state.hold;
-        if (piece) this.callbacks.onRotateTarget(slot);
+        if (piece) {
+          this.callbacks.onRotateTarget(slot);
+          return;
+        }
       }
+      this.callbacks.onCancelPower();
       return;
     }
 
@@ -843,28 +960,48 @@ export class PrismaCanvasView {
         if (e.pointerType === 'mouse') {
           this.callbacks.onPulseTarget(cell.row, cell.col);
         }
+      } else {
+        this.callbacks.onCancelPower();
       }
       return;
     }
 
-    // Non-blocking drag start: always allowed even during clear sweeps or hit-stop!
     const slot = this.hitTestSlot(px, py);
     if (!slot) return;
     const piece = slot.kind === 'tray' ? this.state.tray[slot.index] : this.state.hold;
     if (!piece) return;
 
+    const playable = slot.kind === 'tray' ? this.trayPlayable[slot.index] : this.holdPlayable;
+
+    // Blocked piece feedback: 120ms lateral shake (unless tray piece can still go into open RESERVA)
+    if (!playable) {
+      const canStoreInHold = slot.kind === 'tray' && !this.state.holdUsedThisRound;
+      if (!canStoreInHold) {
+        this.triggerSlotShake(slot);
+        this.callbacks.onBlockedPiece();
+        return;
+      }
+    }
+
+    // Cancel any ongoing elastic return on the same piece
+    if (this.returnAnim.active && this.returnAnim.piece.id === piece.id) {
+      this.returnAnim.active = false;
+    }
+
     const isTouch = e.pointerType === 'touch' || e.pointerType === 'pen';
-    const baseOffset = Math.round(Math.max(76, Math.min(88, this.layout.cellSize * 1.75)));
-    const tallBonus = piece.rows >= 4 ? 10 : 0;
+    const offsetY = isTouch ? this.computeDynamicTouchOffset(py, piece.rows) : 0;
 
     const drag: DragState = {
       pointerId: e.pointerId,
       isTouch,
       source: slot,
       piece,
+      playable,
+      startX: px,
+      startY: py,
       pointerX: px,
       pointerY: py,
-      offsetY: isTouch ? -(baseOffset + tallBonus) : 0,
+      offsetY,
       pickupElapsed: 0,
       visualScale: this.layout.trayBlockScale,
       lastMemoKey: '',
@@ -900,8 +1037,23 @@ export class PrismaCanvasView {
     const drag = this.drag;
     if (!drag || e.pointerId !== drag.pointerId) return;
 
+    // Unplayable tray piece pulled upward toward board instead of sideways to Hold -> block + shake
+    if (!drag.playable && drag.source.kind === 'tray') {
+      const dy = py - drag.startY;
+      const dx = Math.abs(px - drag.startX);
+      if (dy < -24 && dx < this.layout.cellSize * 0.75) {
+        this.drag = null;
+        this.triggerSlotShake(drag.source);
+        this.callbacks.onBlockedPiece();
+        return;
+      }
+    }
+
     drag.pointerX = px;
     drag.pointerY = py;
+    if (drag.isTouch) {
+      drag.offsetY = this.computeDynamicTouchOffset(py, drag.piece.rows);
+    }
     this.updateDragProjection(drag);
     e.preventDefault();
   };
@@ -911,8 +1063,12 @@ export class PrismaCanvasView {
       const px = e.clientX - this.canvasLeft;
       const py = e.clientY - this.canvasTop;
       const cell = this.hitTestBoardCell(px, py) ?? this.pulseHoverCell;
-      if (cell) this.callbacks.onPulseTarget(cell.row, cell.col);
       this.pulseHoverCell = null;
+      if (cell) {
+        this.callbacks.onPulseTarget(cell.row, cell.col);
+      } else {
+        this.callbacks.onCancelPower();
+      }
       return;
     }
 
@@ -921,6 +1077,9 @@ export class PrismaCanvasView {
 
     drag.pointerX = e.clientX - this.canvasLeft;
     drag.pointerY = e.clientY - this.canvasTop;
+    if (drag.isTouch) {
+      drag.offsetY = this.computeDynamicTouchOffset(drag.pointerY, drag.piece.rows);
+    }
     this.updateDragProjection(drag);
     this.drag = null;
 
@@ -934,15 +1093,28 @@ export class PrismaCanvasView {
       return;
     }
 
+    // Clean elastic return to slot (~90ms)
+    this.startReturnAnimation(drag);
+
+    // Dragged back down into dock area = silent cancel; dropped on invalid board spot = knock feedback
+    if (drag.pointerY >= this.layout.dockRect.y - 12) {
+      this.callbacks.onCleanCancel();
+      return;
+    }
+
     const visualY = drag.pointerY + drag.offsetY;
     if (pointInRect(drag.pointerX, visualY, this.layout.boardRect)) {
       this.callbacks.onInvalidDrop();
+    } else {
+      this.callbacks.onCleanCancel();
     }
   };
 
   private onPointerCancel = (e: PointerEvent): void => {
     if (this.drag && e.pointerId === this.drag.pointerId) {
+      const drag = this.drag;
       this.drag = null;
+      this.startReturnAnimation(drag);
     }
   };
 
@@ -960,7 +1132,6 @@ export class PrismaCanvasView {
   }
 
   private update(dt: number): void {
-    // Always keep dragged piece responsive even during micro hit-stop!
     const drag = this.drag;
     if (drag) {
       if (drag.pickupElapsed < PICKUP_ANIM_DURATION) {
@@ -990,7 +1161,19 @@ export class PrismaCanvasView {
       }
     }
 
-    // Smooth combo background color transition
+    if (this.returnAnim.active) {
+      this.returnAnim.elapsed += dt;
+      if (this.returnAnim.elapsed >= this.returnAnim.duration) {
+        this.returnAnim.active = false;
+      }
+    }
+
+    for (let i = 0; i < 4; i++) {
+      if (this.slotShakeTimers[i] > 0) {
+        this.slotShakeTimers[i] = Math.max(0, this.slotShakeTimers[i] - dt);
+      }
+    }
+
     const targetMix =
       this.state.combo <= 1 ? 0 : Math.min(1, (this.state.combo - 1) * 0.18);
     this.comboBgMix += (targetMix - this.comboBgMix) * (1 - Math.exp(-6 * dt));
@@ -999,7 +1182,6 @@ export class PrismaCanvasView {
       this.currentBgFill = lerpRgbCss(this.bgRgb, this.comboRgb, this.comboBgMix);
     }
 
-    // Game Over cascade timer runs smoothly
     if (this.gameOverCascadeActive) {
       this.gameOverCascadeElapsed += dt;
     }
@@ -1013,7 +1195,6 @@ export class PrismaCanvasView {
       if (this.rotateSpinSlot.progress >= 1) this.rotateSpinSlot = null;
     }
 
-    // Micro hit-stop briefly pauses FX/clear/particle motion for juicy impact
     if (this.hitStopTimer > 0) {
       this.hitStopTimer = Math.max(0, this.hitStopTimer - dt);
       return;
@@ -1090,6 +1271,7 @@ export class PrismaCanvasView {
     this.drawBoard(ctx);
     this.drawDock(ctx);
     this.drawParticlesAndCallouts(ctx);
+    this.drawReturningPiece(ctx);
     this.drawDraggedPiece(ctx);
   }
 
@@ -1126,7 +1308,6 @@ export class PrismaCanvasView {
     const previewColor = drag && drag.hoverValid ? drag.piece.color : null;
     const pulseWave = hasLineHighlight ? 0.5 + 0.5 * Math.sin(this.elapsed * 14) : 0;
 
-    // Placed blocks with Color-Match preview & Game Over bottom-to-top stone cascade
     for (let r = 0; r < GRID_SIZE; r++) {
       const row = board[r];
       const gemRow = gems[r];
@@ -1174,7 +1355,6 @@ export class PrismaCanvasView {
           ctx.drawImage(sprite, x, y, cellSize, cellSize);
         }
 
-        // Subtle brightness pulse sheen on Color-Matched blocks
         if (willClear) {
           ctx.globalAlpha = 0.12 + pulseWave * 0.18;
           ctx.drawImage(flashSprite, x, y, cellSize, cellSize);
@@ -1183,7 +1363,6 @@ export class PrismaCanvasView {
       }
     }
 
-    // Cascading line-clear / Zen / Pulse / Second Chance sweep pool
     for (let i = 0; i < 64; i++) {
       const anim = this.clearPool[i];
       if (!anim.active) continue;
@@ -1205,7 +1384,6 @@ export class PrismaCanvasView {
       }
     }
 
-    // Line-completion border overlays on empty cells of completing rows/cols
     if (hasLineHighlight) {
       ctx.globalAlpha = 0.45 + 0.45 * pulseWave;
       const hlSprite = this.sprites.lineHighlightCell;
@@ -1221,7 +1399,6 @@ export class PrismaCanvasView {
       ctx.globalAlpha = 1;
     }
 
-    // Pulse 3x3 target zone highlight
     if (this.activePower === 'pulse') {
       if (this.pulseHoverCell) {
         const bounds = getPulseArea(this.pulseHoverCell.row, this.pulseHoverCell.col);
@@ -1237,13 +1414,12 @@ export class PrismaCanvasView {
       }
 
       ctx.strokeStyle = this.theme.pulseHighlight;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2.4;
       ctx.globalAlpha = 0.65 + 0.35 * Math.sin(this.elapsed * 8);
       strokeRoundRect(ctx, boardRect.x - 1, boardRect.y - 1, boardRect.w + 2, boardRect.h + 2, 13);
       ctx.globalAlpha = 1;
     }
 
-    // Magnetic Smart Ghost Preview
     if (drag && drag.hoverValid && drag.ghostInitialized) {
       const ghostSprite = this.sprites.ghostBlocks[drag.piece.color];
       const cells = drag.piece.cells;
@@ -1263,6 +1439,7 @@ export class PrismaCanvasView {
     baseGap: number,
     alpha: number,
     spinAngle: number,
+    shakeOffsetX: number,
   ): void {
     const maxW = rect.w - 10;
     const maxH = rect.h - 10;
@@ -1276,7 +1453,7 @@ export class PrismaCanvasView {
     const drawStep = drawSize + drawGap;
     const totalW = piece.cols * drawStep - drawGap;
     const totalH = piece.rows * drawStep - drawGap;
-    const cx = rect.x + rect.w * 0.5;
+    const cx = rect.x + rect.w * 0.5 + shakeOffsetX;
     const cy = rect.y + rect.h * 0.5;
 
     const baseSprite = this.sprites.trayBlocks[piece.color];
@@ -1312,6 +1489,13 @@ export class PrismaCanvasView {
     if (alpha !== 1) ctx.globalAlpha = 1;
   }
 
+  private getSlotShakeX(idx: number): number {
+    const t = this.slotShakeTimers[idx];
+    if (t <= 0) return 0;
+    const progress = 1 - t / SLOT_SHAKE_DURATION;
+    return Math.sin(progress * Math.PI * 5) * 7 * (t / SLOT_SHAKE_DURATION);
+  }
+
   private drawDock(ctx: CanvasRenderingContext2D): void {
     const { dockRect, traySlots, holdRect, holdContentRect, trayCellSize, trayCellGap } = this.layout;
     const rotateArmed = this.activePower === 'rotate';
@@ -1319,6 +1503,7 @@ export class PrismaCanvasView {
     ctx.drawImage(this.sprites.dockSurface, dockRect.x, dockRect.y, dockRect.w, dockRect.h);
 
     const drag = this.drag;
+    const ret = this.returnAnim;
     const tray = this.state.tray;
 
     for (let i = 0; i < 3; i++) {
@@ -1326,10 +1511,11 @@ export class PrismaCanvasView {
       const piece = tray[i];
       if (!piece) continue;
       if (drag && drag.source.kind === 'tray' && drag.source.index === i) continue;
+      if (ret.active && ret.source.kind === 'tray' && ret.source.index === i) continue;
 
       if (rotateArmed && !piece.symmetric) {
         ctx.strokeStyle = this.theme.accent;
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.8;
         ctx.globalAlpha = 0.65 + 0.35 * Math.sin(this.elapsed * 9);
         strokeRoundRect(ctx, slot.x + 1, slot.y + 1, slot.w - 2, slot.h - 2, 10);
         ctx.globalAlpha = 1;
@@ -1341,9 +1527,26 @@ export class PrismaCanvasView {
         this.rotateSpinSlot.source.index === i
           ? (1 - this.rotateSpinSlot.progress) * (-Math.PI / 2)
           : 0;
-      const alpha = rotateArmed && piece.symmetric ? 0.35 : 1;
 
-      this.drawPieceInSlot(ctx, piece, slot, trayCellSize, trayCellGap, alpha, spin);
+      // Dim unplayable pieces to ~35% opacity for instant board readability
+      const playable = this.trayPlayable[i];
+      let alpha = 1;
+      if (rotateArmed) {
+        alpha = piece.symmetric ? 0.35 : 1;
+      } else if (!playable) {
+        alpha = 0.35;
+      }
+
+      this.drawPieceInSlot(
+        ctx,
+        piece,
+        slot,
+        trayCellSize,
+        trayCellGap,
+        alpha,
+        spin,
+        this.getSlotShakeX(i),
+      );
 
       if (rotateArmed && !piece.symmetric) {
         ctx.fillStyle = this.theme.accent;
@@ -1371,7 +1574,7 @@ export class PrismaCanvasView {
       strokeRoundRect(ctx, holdRect.x, holdRect.y, holdRect.w, holdRect.h, 10);
     } else if (rotateArmed && this.state.hold && !this.state.hold.symmetric) {
       ctx.strokeStyle = this.theme.accent;
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.8;
       strokeRoundRect(ctx, holdRect.x, holdRect.y, holdRect.w, holdRect.h, 10);
     } else {
       ctx.strokeStyle = this.theme.holdBorder;
@@ -1392,12 +1595,19 @@ export class PrismaCanvasView {
     ctx.fillText('RESERVA', holdRect.x + holdRect.w * 0.5, holdRect.y + 4);
 
     const isHoldDragged = drag?.source.kind === 'hold';
-    if (this.state.hold && !isHoldDragged) {
+    const isHoldReturning = ret.active && ret.source.kind === 'hold';
+    if (this.state.hold && !isHoldDragged && !isHoldReturning) {
       const spin =
         this.rotateSpinSlot && this.rotateSpinSlot.source.kind === 'hold'
           ? (1 - this.rotateSpinSlot.progress) * (-Math.PI / 2)
           : 0;
-      const alpha = rotateArmed && this.state.hold.symmetric ? 0.35 : 1;
+      let alpha = 1;
+      if (rotateArmed) {
+        alpha = this.state.hold.symmetric ? 0.35 : 1;
+      } else if (!this.holdPlayable) {
+        alpha = 0.35;
+      }
+
       this.drawPieceInSlot(
         ctx,
         this.state.hold,
@@ -1406,6 +1616,7 @@ export class PrismaCanvasView {
         trayCellGap,
         alpha,
         spin,
+        this.getSlotShakeX(3),
       );
       if (rotateArmed && !this.state.hold.symmetric) {
         ctx.fillStyle = this.theme.accent;
@@ -1472,6 +1683,44 @@ export class PrismaCanvasView {
       ctx.fillText(ft.text, ft.x, ft.y);
     }
     ctx.globalAlpha = 1;
+  }
+
+  private drawReturningPiece(ctx: CanvasRenderingContext2D): void {
+    const anim = this.returnAnim;
+    if (!anim.active) return;
+
+    const t = Math.min(1, anim.elapsed / anim.duration);
+    // Snappy ease-out-back for crisp tactile return (~90ms)
+    const c1 = 1.4;
+    const c3 = c1 + 1;
+    const inv = t - 1;
+    const ease = 1 + c3 * inv * inv * inv + c1 * inv * inv;
+
+    const cx = anim.startX + (anim.endX - anim.startX) * ease;
+    const cy = anim.startY + (anim.endY - anim.startY) * ease;
+    const scale = anim.startScale + (anim.endScale - anim.startScale) * ease;
+
+    const { cellSize, cellGap } = this.layout;
+    const blockSize = cellSize * scale;
+    const gap = cellGap * scale;
+    const step = blockSize + gap;
+    const pieceW = anim.piece.cols * step - gap;
+    const pieceH = anim.piece.rows * step - gap;
+    const startX = cx - pieceW * 0.5;
+    const startY = cy - pieceH * 0.5;
+
+    const baseSprite = this.sprites.gridBlocks[anim.piece.color];
+    const gemSprite = this.sprites.gemGridBlocks[anim.piece.color];
+    const gemR = anim.piece.gemCell ? anim.piece.gemCell[0] : -1;
+    const gemC = anim.piece.gemCell ? anim.piece.gemCell[1] : -1;
+    const cells = anim.piece.cells;
+
+    for (let i = 0; i < cells.length; i++) {
+      const r = cells[i][0];
+      const c = cells[i][1];
+      const sprite = r === gemR && c === gemC ? gemSprite : baseSprite;
+      ctx.drawImage(sprite, startX + c * step, startY + r * step, blockSize, blockSize);
+    }
   }
 
   private drawDraggedPiece(ctx: CanvasRenderingContext2D): void {
